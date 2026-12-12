@@ -22729,7 +22729,7 @@ static void hc_bf16_wread_and_chain(const Plugin& pl, hipStream_t hs, int64_t M,
     if (pl.record) {
         if (out[1].fns == out[0].fns) bad += " unfused-chain-same-fn";
         if (out[3].fns == out[2].fns) bad += " fused-chain-same-fn";
-        if (M <= 8 && (out[2].nd != 2 || out[3].nd != 2))
+        if (M <= 8 && ((out[2].nd != 2 && out[2].nd != 3) || out[3].nd != out[2].nd))
             bad += fmt(" fused-nd(%d,%d!=2)", out[2].nd, out[3].nd);
     }
     int64_t nz = 0;

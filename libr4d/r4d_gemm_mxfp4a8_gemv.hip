@@ -35,6 +35,8 @@
 #include "r4d_keyed.h"
 #include "r4d_gemm_args.h"
 #include "r4d_common.h"
+#include "r4d_emit.h"
+#include "r4d_chain.h"
 #include "r4d_mxfp4.h"
 
 #include <hip/hip_bf16.h>
@@ -53,7 +55,7 @@ typedef float mxg_v8f __attribute__((ext_vector_type(8)));
 typedef int   mxg_v2i __attribute__((ext_vector_type(2)));
 
 // The dot form: TN 16-column tiles a block, MT >= M rows. Needs K % 64 == 0.
-template <int MT, int TN, bool ABLK>
+template <int MT, int TN, bool ABLK, class CH = R4dUnchained>
 __global__ __launch_bounds__(R4D_MXG_KW * 32)
 void r4d_gemm_mxfp4a8_gemv_kernel(
     const unsigned char* __restrict__ A, const float* __restrict__ As,
@@ -85,6 +87,7 @@ void r4d_gemm_mxfp4a8_gemv_kernel(
     for (int t = 0; t < TN; ++t)
 #pragma unroll
       for (int c = 0; c < 4; ++c) acc[m][t][c] = 0.f;
+  if constexpr (CH::on) r4d_chain_wait();
 
 #pragma unroll 4
   for (int gi = wave; gi < groups; gi += KW) {
@@ -155,6 +158,7 @@ void r4d_gemm_mxfp4a8_gemv_kernel(
       C[(size_t)m * ldc + col] = (__hip_bfloat16)(ABLK ? sum * rf : sum * rf * As[(size_t)m * as_rs]);
     }
   }
+  if constexpr (CH::on) r4d_chain_done();
 }
 
 // The WMMA form: TN 16-column tiles a block, RT 16-row tiles (M <= 16 RT). Needs K % 128 == 0 (a
@@ -168,7 +172,7 @@ void r4d_gemm_mxfp4a8_gemv_kernel(
 // each activation fragment once for both. On narrow or shallow weights two tiles lose (fewer
 // blocks than the part has units, a short K a wave), so the launcher takes two only from N 4096
 // and K 3072, past 24 rows. Four tiles spill past 32 rows.
-template <bool ABLK, int RT, int TN = 1>
+template <bool ABLK, int RT, int TN = 1, class CH = R4dUnchained>
 __global__ __launch_bounds__(R4D_MXG_KW * 32)
 void r4d_gemm_mxfp4a8_gemvw_kernel(
     const unsigned char* __restrict__ A, const float* __restrict__ As,
@@ -191,6 +195,7 @@ void r4d_gemm_mxfp4a8_gemvw_kernel(
   for (int r = 0; r < RT; ++r)
 #pragma unroll
     for (int t = 0; t < TN; ++t) tot[r][t] = (mxg_v8f)(0.f);
+  if constexpr (CH::on) r4d_chain_wait();
   for (int ch = wave; ch < chunks; ch += KW) {
     unsigned wv[TN][8];
 #pragma unroll
@@ -260,11 +265,12 @@ void r4d_gemm_mxfp4a8_gemvw_kernel(
       }
     }
   }
+  if constexpr (CH::on) r4d_chain_done();
 }
 
 namespace {
 void mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M, int K, int N,
-                int as_group, int as_rs, long stream, int lda, int ldws, int ldc) {
+                int as_group, int as_rs, long stream, int lda, int ldws, int ldc, bool chain = false) {
   if (M < 1 || M > (K % 128 == 0 ? R4D_MXG_WMMA_MAX_M : R4D_MXG_MAX_M))
     throw std::runtime_error("r4d gemm_mxfp4a8_gemv: M must be 1..8, or 1..64 when K % 128 == 0");
   if (N < 16 || N % 16) throw std::runtime_error("r4d gemm_mxfp4a8_gemv: N must be a multiple of 16");
@@ -286,9 +292,10 @@ void mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M,
     // Two column tiles a block from 25 rows on a wide and deep enough weight (see the kernel); an
     // odd tile count keeps one.
     const bool tn2 = M > 24 && tiles % 2 == 0 && N >= 4096 && K >= 3072;
-#define MXW_L(AB_, RT_, TN_) hipLaunchKernelGGL((r4d_gemm_mxfp4a8_gemvw_kernel<AB_, RT_, TN_>), \
-                                                dim3(tiles / TN_), block, 0, st, Ap, Sp, Wp, Zp, Rp, \
-                                                Cp, M, K, as_rs, lda, ldws, ldc)
+#define MXW_E(AB_, RT_, TN_, CH_) (void)R4D_EMIT((RadStream)st, (r4d_gemm_mxfp4a8_gemvw_kernel<AB_, RT_, TN_, CH_>), \
+                                                 dim3(tiles / TN_), block, 0, Ap, Sp, Wp, Zp, Rp, \
+                                                 Cp, M, K, as_rs, lda, ldws, ldc)
+#define MXW_L(AB_, RT_, TN_) do { if (chain) MXW_E(AB_, RT_, TN_, r4dchain); else MXW_E(AB_, RT_, TN_, R4dUnchained); } while (0)
 #define MXW_TN(AB_, RT_) { if (tn2) MXW_L(AB_, RT_, 2); else MXW_L(AB_, RT_, 1); }
 #define MXW_AB(RT_) { if (ablk) MXW_TN(true, RT_) else MXW_TN(false, RT_) }
     // One row tile is at most 16 rows, below the two-column threshold.
@@ -297,6 +304,7 @@ void mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M,
 #undef MXW_AB
 #undef MXW_TN
 #undef MXW_L
+#undef MXW_E
     return;
   }
   // Tiles a block carries: enough to amortise the activation loads at several rows, the widest that
@@ -304,9 +312,10 @@ void mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M,
   int tn = M >= 3 ? 4 : (M == 2 ? 2 : 1);
   while (tn > 1 && tiles % tn) tn >>= 1;
   const dim3 grid(tiles / tn);
-#define MXG_L(MT_, TN_, AB_)                                                                   \
-  hipLaunchKernelGGL((r4d_gemm_mxfp4a8_gemv_kernel<MT_, TN_, AB_>), grid, block, 0, st, Ap, Sp, \
-                     Wp, Zp, Rp, Cp, M, K, as_rs, lda, ldws, ldc)
+#define MXG_E(MT_, TN_, AB_, CH_)                                                              \
+  (void)R4D_EMIT((RadStream)st, (r4d_gemm_mxfp4a8_gemv_kernel<MT_, TN_, AB_, CH_>), grid, block, 0, Ap, Sp, \
+                 Wp, Zp, Rp, Cp, M, K, as_rs, lda, ldws, ldc)
+#define MXG_L(MT_, TN_, AB_) do { if (chain) MXG_E(MT_, TN_, AB_, r4dchain); else MXG_E(MT_, TN_, AB_, R4dUnchained); } while (0)
 #define MXG_AB(MT_, TN_) { if (ablk) MXG_L(MT_, TN_, true); else MXG_L(MT_, TN_, false); }
 #define MXG_TN(MT_) { if (tn == 4) MXG_AB(MT_, 4) else if (tn == 2) MXG_AB(MT_, 2) else MXG_AB(MT_, 1) }
   if (M == 1) MXG_AB(1, 1)
@@ -316,6 +325,7 @@ void mxg_launch(long a, long ascale, long wq, long ws, long wref, long c, int M,
 #undef MXG_TN
 #undef MXG_AB
 #undef MXG_L
+#undef MXG_E
 }
 }  // namespace
 
@@ -337,6 +347,7 @@ extern "C" int r4d_rad_gemm_mxfp4a8_gemv(const RadArgs* a, RadStream s) {
     int as_group = 0, as_rs = 1;
     rc = mx_ascale_grid(g, &as_group, &as_rs, mp.n);
     if (rc != RAD_OK) return rc;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(g.M) && mp.n == 1;
     const long long kb = (g.K + 127) / 128;
     for (int p = 0; p < mp.n; ++p) {
         const long long n0 = mp.n0[p], np = mp.n1[p] - mp.n0[p];
@@ -345,7 +356,7 @@ extern "C" int r4d_rad_gemm_mxfp4a8_gemv(const RadArgs* a, RadStream s) {
                        r4d_addr(g.b) + n0 * g.K / 2, r4d_addr(g.bscale) + n0,
                        r4d_addr(g.bref) + n0, r4d_addr(g.y) + n0 * 2,
                        (int)g.M, (int)g.K, (int)np, as_group, as_rs, (long)(uintptr_t)s,
-                       (int)(mp.lda ? mp.lda : g.K), (int)g.N, (int)g.N));
+                       (int)(mp.lda ? mp.lda : g.K), (int)g.N, (int)g.N, chain));
     }
     return RAD_OK;
 }

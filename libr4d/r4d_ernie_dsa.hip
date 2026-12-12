@@ -84,6 +84,7 @@ struct TokenScoreMeta {
     int  rows, cols, seqs, pages, bs, window, row0;
     float norm;
     int  kiter;   /* key tiles a block */
+    int  _pad;
 };
 
 __global__ __launch_bounds__(64) void dsa_rebase_cu_kernel(const int32_t* __restrict__ cu,
@@ -454,10 +455,11 @@ struct MlaSparseMeta {
     const void*     sinks;
     void*           scratch;
     uint16_t*       out;
-    int  rows, heads, bs, max_sel, splits;
+    int  rows, heads, bs, max_sel, splits, _pad0;
     long max_slots;
     long q_r, q_h, qr_r, qr_h, o_r, o_h, kv_p, kv_t, sl_r, sl_c, ln_s, sk_s;
     float scale;
+    int _pad1;
 };
 
 __device__ __forceinline__ void mla_load16(const uint16_t* p, float out[16]) {

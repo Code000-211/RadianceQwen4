@@ -1833,7 +1833,7 @@ static const RadConstraint cGemmNtI8A8M16[] = {
 /* The slices' own N (multiples of 16, as the K-parallel tile's) and src are checked at launch: a
  * constraint on an absent optional key does not hold. */
 static const RadConstraint cGemmNtQMultiI8[] = {
-    C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128), C_DIV("N0", 16), C_EQ("group", R4D_I8_GROUP),
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 128), C_DIV("N0", 16), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8 i8a8h"),
 };
 static const RadConstraint cGemmNtI8A8Tiled[] = {
@@ -5906,6 +5906,8 @@ extern "C" int rad_kernel_chain(int i) {
         /* the split-KV decode and its merge (r4d_decode_launch_win); their prefill kernel stays
          * plain, and the backend chains only the kernels named r4dchain* */
         "attn_decode_h256_gqa2_i8", "attn_decode_h256_gqa2_bf16kv",
+        "attn_decode_h128_gqa8w_i8", "attn_decode_h128_gqa8w_bf16kv",
+        "gemm_mxfp4a8_gemv", "gemm_mxfp4a8_gemv_wide", "rmsnorm_quant_fp8",
         "attn_qrow_decode_h256_gqa2_i8", "attn_qrow_decode_h256_gqa2_bf16kv",
         /* ...and their tree verify forms (O_TREE instances, the same launch) */
         "attn_qrow_tree_decode_h256_gqa2_i8", "attn_qrow_tree_decode_h256_gqa2_bf16kv",

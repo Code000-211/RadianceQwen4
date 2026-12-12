@@ -466,6 +466,7 @@ struct HcaAttnMeta {
     long q_r, q_h, o_r, o_h, comp_p, raw_p, raw_t;
     long cbt_r, cbt_c, rbt_r, rbt_c, pos_s, sink_s, used_s;
     float scale;
+    int _pad1;
 };
 
 __device__ __forceinline__ void load16_bf16(const uint16_t* p, float out[16]) {
@@ -1176,16 +1177,18 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     }
 
     const dim3 agrid((unsigned)M, (unsigned)((heads + 3) / 4), (unsigned)splits);
+    int emit_rc = RAD_OK;
     if (sink_bf16) {
-        hipLaunchKernelGGL(attend_hca<true>, agrid, dim3(128), 0, (hipStream_t)s, m);
-        if (splits > 1)
-            hipLaunchKernelGGL(merge_hca<true>, dim3((unsigned)M, (unsigned)((heads + 3) / 4)),
-                               dim3(128), 0, (hipStream_t)s, m);
+        emit_rc = R4D_EMIT(s, attend_hca<true>, agrid, dim3(128), 0, m);
+        if (emit_rc == RAD_OK && splits > 1)
+            emit_rc = R4D_EMIT(s, merge_hca<true>, dim3((unsigned)M, (unsigned)((heads + 3) / 4)),
+                               dim3(128), 0, m);
     } else {
-        hipLaunchKernelGGL(attend_hca<false>, agrid, dim3(128), 0, (hipStream_t)s, m);
-        if (splits > 1)
-            hipLaunchKernelGGL(merge_hca<false>, dim3((unsigned)M, (unsigned)((heads + 3) / 4)),
-                               dim3(128), 0, (hipStream_t)s, m);
+        emit_rc = R4D_EMIT(s, attend_hca<false>, agrid, dim3(128), 0, m);
+        if (emit_rc == RAD_OK && splits > 1)
+            emit_rc = R4D_EMIT(s, merge_hca<false>, dim3((unsigned)M, (unsigned)((heads + 3) / 4)),
+                               dim3(128), 0, m);
     }
+    if (emit_rc != RAD_OK) return R4D_NO(RAD_E_DEVICE);
     return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }

@@ -36,9 +36,9 @@ __device__ float* partials(uint16_t* x, long row, long pitch) {
 struct InX {
     uint16_t* x;
     long xp;
-    int chunks;
+    long chunks;
     __device__ float* at(long row, int j, int chunk) const {
-        return partials(x, row, xp) + j * chunks + chunk;
+        return partials(x, row, xp) + (long)j * chunks + chunk;
     }
     __device__ void pad(long, int, int) const {}
 };
