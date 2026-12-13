@@ -192,6 +192,12 @@ struct GdnQ {
     /* Set before declare for plain bf16 / bf16x12 trunks: fuses qkv|a|b into ssm_in, keeps z in
      * ssm_z, declares weights via decl_linear_bf16, and uses exact-wire ar_rmsnorm. */
     bool       bf16_pack = false;
+    /* Set before declare for hybrid TP-prefill / replicated-decode: declares all weights with
+     * RAD_SHARD_NONE under logical names suffixed by `wtag` (e.g. "_rep") and omits all-reduce.
+     * `decode_only` additionally skips prefill-only ops (conv_prep, kkt, scan, gnorm). */
+    bool       replicated  = false;
+    bool       decode_only = false;
+    const char* wtag       = "";
     rad_weight w_z = 0;
     rad_op     op_z = 0;
     rad_op     op_pf = 0;
@@ -328,27 +334,32 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     }
     /* Maps before weights: weight encodings are looked up through the map. */
-    RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.ssm_ab.weight", l),     { s.in_a, s.in_b }, 0));
-    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_conv1d.weight", l), s.conv1d));
-    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_a_log", l),         s.a_log));
-    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_dt.bias", l),       s.dt_bias));
-    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_norm.weight", l),   s.out_norm));
+    const char* tag = wtag ? wtag : "";
+    const auto sh_row = replicated ? RAD_SHARD_NONE : RAD_SHARD_ROW;
+    const auto sh_col = replicated ? RAD_SHARD_NONE : RAD_SHARD_COL;
+    RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.ssm_ab%s.weight", l, tag),     { s.in_a, s.in_b }, 0));
+    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_conv1d%s.weight", l, tag), s.conv1d));
+    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_a_log%s", l, tag),         s.a_log));
+    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_dt%s.bias", l, tag),       s.dt_bias));
+    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_norm%s.weight", l, tag),   s.out_norm));
     /* The decay and beta projections, bf16 as in the checkpoint. Row-sharded with their value
      * heads: the two-part split gives rank r rows [r*n_head_v, (r+1)*n_head_v) of each of a and
      * b, which a contiguous slice of the concatenation would not. */
-    w_ab       = decl_w(b, nm.f("blk.%d.ssm_ab.weight", l),     RAD_BF16, {ab_dim, g.n_embd},
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l), 0,
-                        {cfg.n_head_v, cfg.n_head_v});
+    w_ab       = decl_w(b, nm.f("blk.%d.ssm_ab%s.weight", l, tag),     RAD_BF16, {ab_dim, g.n_embd},
+                        RAD_ACCESS_PER_TOKEN, sh_row, grp_layer(l), 0,
+                        replicated ? std::initializer_list<int64_t>{}
+                                   : std::initializer_list<int64_t>{cfg.n_head_v, cfg.n_head_v});
     /* The depthwise convolution shards with its channels, [q|k|v] (three parts). */
-    w_conv     = decl_w(b, nm.f("blk.%d.ssm_conv1d.weight", l), RAD_BF16,
+    w_conv     = decl_w(b, nm.f("blk.%d.ssm_conv1d%s.weight", l, tag), RAD_BF16,
                         {conv_dim, cfg.conv_width},
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l), 0,
-                        {cfg.k_dim(), cfg.k_dim(), cfg.v_dim()});
-    w_a_log    = decl_w(b, nm.f("blk.%d.ssm_a_log", l),         RAD_F32, {cfg.n_head_v},
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));
-    w_dt_bias  = decl_w(b, nm.f("blk.%d.ssm_dt.bias", l),       RAD_F32, {cfg.n_head_v},
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));
-    w_out_norm = decl_w(b, nm.f("blk.%d.ssm_norm.weight", l),   RAD_F32, {cfg.head_v},
+                        RAD_ACCESS_PER_TOKEN, sh_row, grp_layer(l), 0,
+                        replicated ? std::initializer_list<int64_t>{}
+                                   : std::initializer_list<int64_t>{cfg.k_dim(), cfg.k_dim(), cfg.v_dim()});
+    w_a_log    = decl_w(b, nm.f("blk.%d.ssm_a_log%s", l, tag),         RAD_F32, {cfg.n_head_v},
+                        RAD_ACCESS_PER_TOKEN, sh_row, grp_layer(l));
+    w_dt_bias  = decl_w(b, nm.f("blk.%d.ssm_dt%s.bias", l, tag),       RAD_F32, {cfg.n_head_v},
+                        RAD_ACCESS_PER_TOKEN, sh_row, grp_layer(l));
+    w_out_norm = decl_w(b, nm.f("blk.%d.ssm_norm%s.weight", l, tag),   RAD_F32, {cfg.head_v},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
 
     /* Norm and quantise in one op (rad_linear.h: NormQuant); the qkv|z and a|b projections read
@@ -363,10 +374,12 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
      *
      * The four row parts are required so rank r owns its slice of each of q, k, v and z; one
      * contiguous cut would give rank 0 all of q and k. */
-    RAD_ARCH_TRY(in.declare(b, nm, g, nm.f("blk.%d.ssm_inz", l), conv_dim + v_dim, g.n_embd,
-                            RAD_SHARD_ROW, grp_layer(l), { s.in_qkv, s.in_z }, w.h, w.in.x, 0,
-                            { cfg.k_dim(), cfg.k_dim(), cfg.v_dim(), cfg.v_dim() }, 0, 0));
-    if (cfg.uneven()) {
+    RAD_ARCH_TRY(in.declare(b, nm, g, nm.f("blk.%d.ssm_inz%s", l, tag), conv_dim + v_dim, g.n_embd,
+                            sh_row, grp_layer(l), { s.in_qkv, s.in_z }, w.h, w.in.x, 0,
+                            replicated ? std::initializer_list<int64_t>{}
+                                       : std::initializer_list<int64_t>{ cfg.k_dim(), cfg.k_dim(), cfg.v_dim(), cfg.v_dim() },
+                            0, 0));
+    if (!replicated && cfg.uneven()) {
         /* This rank's heads of each part, in container rows: q and k by K head, v and z by V head.
          * The scale plane of a row shard has the same rows (its blocks run along K). */
         const int64_t kl = cfg.k_first * cfg.head_k, vl = cfg.v_first * cfg.head_v;
@@ -404,26 +417,28 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     }
 
     /* ---- the chunked path. As in the bf16 block, except `a` and `b_gate` are views of `ab`. */
-    op_conv_prep = rw(b, RAD_OP(b, "gdn_conv_prep",
-                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
-                                     RAD_INT("head_v", cfg.head_v), RAD_INT("chunk", cfg.chunk),
-                                     RAD_INT("conv_width", cfg.conv_width)),
-                          RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias)),
-                      {w.in.x, w.ab}, {w.q, w.k, w.v, w.gdec, w.beta});
-    op_kkt  = rw(b, RAD_OP(b, "gdn_kkt_solve",
-                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k)),
-                     RAD_NOWEIGHTS),
-                 {w.k, w.beta, w.gdec}, {w.kkt});
-    op_scan = rw(b, RAD_OP(b, "gdn_chunk_scan",
-                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
-                                RAD_INT("head_v", cfg.head_v), RAD_F64("scale", q_scale)),
-                     RAD_NOWEIGHTS),
-                 {w.q, w.k, w.v, w.kkt, w.gdec, w.beta}, {w.o.x});
-    op_gnorm = rw(b, RAD_OP(b, "gdn_gated_rmsnorm",
-                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("channels", cfg.head_v),
-                                 RAD_F64("eps", g.eps), RAD_STR("act", cfg.act)),
-                      RAD_WEIGHTS(w_out_norm)),
-                  {w.o.x, w.in.x}, {w.o.x});
+    if (!decode_only) {
+        op_conv_prep = rw(b, RAD_OP(b, "gdn_conv_prep",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                                         RAD_INT("head_v", cfg.head_v), RAD_INT("chunk", cfg.chunk),
+                                         RAD_INT("conv_width", cfg.conv_width)),
+                              RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias)),
+                          {w.in.x, w.ab}, {w.q, w.k, w.v, w.gdec, w.beta});
+        op_kkt  = rw(b, RAD_OP(b, "gdn_kkt_solve",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k)),
+                         RAD_NOWEIGHTS),
+                     {w.k, w.beta, w.gdec}, {w.kkt});
+        op_scan = rw(b, RAD_OP(b, "gdn_chunk_scan",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                                    RAD_INT("head_v", cfg.head_v), RAD_F64("scale", q_scale)),
+                         RAD_NOWEIGHTS),
+                     {w.q, w.k, w.v, w.kkt, w.gdec, w.beta}, {w.o.x});
+        op_gnorm = rw(b, RAD_OP(b, "gdn_gated_rmsnorm",
+                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("channels", cfg.head_v),
+                                     RAD_F64("eps", g.eps), RAD_STR("act", cfg.act)),
+                          RAD_WEIGHTS(w_out_norm)),
+                      {w.o.x, w.in.x}, {w.o.x});
+    }
 
     /* ---- the recurrent path. */
     op_conv_update = rw(b, RAD_OP(b, "gdn_conv_update",
@@ -515,16 +530,16 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     /* qwen4exp_lora: linear_attn.out_proj is a LoRA module kind. The plain bf16 view is
      * taken only when a runtime adapter targets this source (see the gated attn block). */
     out.plain_bf16_view = s.out && rad_lora_source_targeted(b, s.out);
-    RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.ssm_out", l), g.n_embd, v_dim,
-                             RAD_SHARD_COL, grp_layer(l), { s.out }, w.o, w.h.x, 0, {},
-                             cfg.uneven() ? cfg.v_first * cfg.head_v : 0,
-                             cfg.uneven() ? cfg.v_first * cfg.head_v + v_dim : 0));
+    RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.ssm_out%s", l, tag), g.n_embd, v_dim,
+                             sh_col, grp_layer(l), { s.out }, w.o, w.h.x, 0, {},
+                             (!replicated && cfg.uneven()) ? cfg.v_first * cfg.head_v : 0,
+                             (!replicated && cfg.uneven()) ? cfg.v_first * cfg.head_v + v_dim : 0));
 
-    if (g.world > 1)
+    if (!replicated && g.world > 1)
         op_ar = decl_all_reduce(b, g, w.h.x);
     /* The same collective for a caller that runs it beside other work (issue_ar, a pipelined
      * prefill): at `overlap` 1 it gets the rows that hold fewer CUs while waiting on the link. */
-    if (g.world > 1 && ar_overlap > 0)
+    if (!replicated && g.world > 1 && ar_overlap > 0)
         op_ar_ov = decl_all_reduce_overlap(b, g, w.h.x, ar_overlap);
     /* Only when the next block's norm will not add (rad_linear.h: NormQuant). */
     if (add_out)

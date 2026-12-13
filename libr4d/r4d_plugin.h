@@ -486,6 +486,7 @@ int64_t r4d_rad_attn_decode_h256_gqa8_i8_scratch(const RadArgs*);
 
 /* -- gated delta net (r4d_gdn_*.hip) -- */
 int r4d_rad_gdn_chunk_scan      (const RadArgs*, RadStream);
+int r4d_rad_gdn_state_xfer      (const RadArgs*, RadStream);
 int r4d_rad_gdn_kkt_solve       (const RadArgs*, RadStream);
 int r4d_rad_gdn_recurrent_update(const RadArgs*, RadStream);
 /* gdn_conv_update folded into the recurrent update's prologue for the decode shape; q/k/v are

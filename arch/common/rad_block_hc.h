@@ -174,16 +174,20 @@ struct HyperConn {
     int  declare_gather(RadBuilder* b, const GatherSrc& src);
     int  declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t rows);
     /* Whether `prev`'s write can ride this connection's read of the whole step [0, T): one piece,
-     * no checkpoint cut, and `prev` the connection whose gains and output this read consumes. */
-    bool wread_takes(const HyperConn& prev, int64_t T, int64_t cut) const {
-        return op_wread && T >= 1 && T <= wread_rows && prev.op_write && !prev.takes_ar(T)
+     * no checkpoint cut, and `prev` the connection whose gains and output this read consumes.
+     * `prev_skip_ar`: the caller skipped `prev`'s all-reduce on this step (e.g. replicated GDN
+     * decode), so the fused non-AR write+read applies even when `prev.takes_ar(T)` is true. */
+    bool wread_takes(const HyperConn& prev, int64_t T, int64_t cut,
+                     bool prev_skip_ar = false) const {
+        return op_wread && T >= 1 && T <= wread_rows && prev.op_write
+               && (prev_skip_ar || !prev.takes_ar(T))
                && prev.w.inj == inj_prev && prev.w.x.x == w.x.x && prev.w.h == w.h
                && (c.read_rows <= 0 || T <= c.read_rows) && (cut <= 0 || cut >= T);
     }
     void wread(RadCtx* c_, int64_t T) const;
 
     void read (RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
-    void write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
+    void write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool skip_ar = false) const;
     /* The read over rows [0, T), in pieces of Config::read_rows where it is set; one read
      * otherwise. The read's down product splits K by how many row tiles it is handed
      * (hc_down_kchunk in libr4d), so one read over twice the rows sums in a different order than
@@ -1116,9 +1120,9 @@ struct HcProject {
 /* The block's output `y` is read from `w.x.x`, the buffer the read wrote the block's input to:
  * every block leaves its delta in the activation its norm produced, and the input is dead by
  * then. */
-inline void HyperConn::write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const {
+inline void HyperConn::write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool skip_ar) const {
     if (!op_write) return;
-    if (takes_gather(T)) {
+    if (!skip_ar && takes_gather(T)) {
         const int64_t k = gsrc.top_k;
         const bool shared = gsrc.sh && gsrc.sg;
         const rad_op op = ar_exact_write_takes(g, T) ? op_ar_gather_write : op_ar_gather_write6;
@@ -1132,7 +1136,7 @@ inline void HyperConn::write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) co
                     brow_slice(w.h, r0, rows, hn()));
         return;
     }
-    RAD_ISSUE_N(c_, takes_ar(T) ? ar_write(T) : op_write, rows,
+    RAD_ISSUE_N(c_, (!skip_ar && takes_ar(T)) ? ar_write(T) : op_write, rows,
                 brow_slice(w.x.x, r0, rows, g.n_embd),
                 brow_slice(w.inj, r0, rows, c.hc),
                 brow_slice(w.h, r0, rows, hn()));

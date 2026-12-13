@@ -142,6 +142,9 @@ struct Layer {
     AttnGatedQ attn;
     QsaIndexer   qsa;        /* full-attention layers only; inert when the checkpoint has none */
     GdnQ       gdn;
+    /* Optional replicated decode-only GDN block (RADIANCE_GDN_REP_DECODE > 0): runs at decode
+     * without an all-reduce, while `gdn` continues to serve TP prefill / mixed steps. */
+    GdnQ       gdn_rep;
     MoeQ       mlp;
     /* The control vector's projection, applied to the wide stream right after this layer's
      * feed-forward write -- where llama.cpp's `build_cvec(res_hc, il)` sits in the `qwen4exp`
@@ -174,6 +177,11 @@ struct Model {
      * Hugging Face names a recipe-built container uses. */
     bool           gguf = false;
     GdnQ::Config gcfg{};
+    GdnQ::Config gcfg_rep{};
+    /* Opt-in hybrid TP-prefill / replicated-decode threshold for GDN layers
+     * (RADIANCE_GDN_REP_DECODE=<max_tok>; 0 = disabled). */
+    int64_t      gdn_rep_max_tok = 0;
+    int64_t      gdn_conv_slots  = 0;
     MoeQ::Config moecfg{};
     /* The trunk's linears are int8 (LinearQ::i8), as read from the first delta-net layer's input
      * projection before the activation buffers are declared. */
@@ -195,6 +203,7 @@ struct Model {
     int64_t n_rot = 0;
 
     rad_kvgroup kv_full = 0, kv_state = 0, kv_conv = 0;
+    rad_kvgroup kv_state_rep = 0, kv_conv_rep = 0;
     /* PLE lives on exactly one layer; -1 when the checkpoint has none or this build does not
      * declare that layer. */
     PleLayer    ple;
@@ -219,6 +228,12 @@ struct Model {
     /* the delta net's */
     ActQ  a_in{}, a_go{};
     rad_buf b_ab = 0, b_gq = 0, b_gk = 0, b_gv = 0, b_gdec = 0, b_beta = 0, b_kkt = 0;
+    /* replicated decode-only GDN activations & TP<->replicated state sync scratch/ops */
+    ActQ  a_in_rep{}, a_go_rep{};
+    rad_buf b_ab_rep = 0, b_gq_rep = 0, b_gk_rep = 0, b_gv_rep = 0;
+    rad_buf b_gst_pack = 0, b_gst_gath = 0, b_gcv_pack = 0, b_gcv_gath = 0;
+    rad_op  op_gst_f2t = 0, op_gst_pack = 0, op_gst_gath = 0, op_gst_unpack = 0;
+    rad_op  op_gcv_f2t = 0, op_gcv_pack = 0, op_gcv_gath = 0, op_gcv_unpack = 0;
 
     /* the routed feed-forward's */
     rad_buf b_rlogits = 0, b_eids = 0, b_ew = 0, b_sorted = 0, b_eoff = 0, b_ecnt = 0;
@@ -868,6 +883,34 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.kv_conv = rad_decl_kv_group(b, nm.f("kv_gdn_conv"), &cd);
         if (!m.kv_full || !m.kv_state || !m.kv_conv) return RAD_E_INVAL;
 
+        /* Opt-in hybrid TP-prefill / replicated-decode for GDN layers
+         * (RADIANCE_GDN_REP_DECODE=<max_tok>; 0 = disabled). Only enabled on even head splits
+         * with world > 1 and outside calibration runs. */
+        if (g.world > 1 && !m.moecfg.calib && !m.gcfg.uneven()) {
+            const char* env_rep = std::getenv("RADIANCE_GDN_REP_DECODE");
+            const int64_t req = env_rep && *env_rep ? std::strtoll(env_rep, nullptr, 10) : 0;
+            if (req > 0) {
+                m.gdn_rep_max_tok = req < g.max_tok ? req : g.max_tok;
+                m.gcfg_rep = m.gcfg;
+                m.gcfg_rep.n_head_k = m.gcfg.n_head_k_all;
+                m.gcfg_rep.n_head_v = m.gcfg.n_head_v_all;
+                m.gcfg_rep.k_first = -1;
+                m.gcfg_rep.v_first = -1;
+                m.gdn_conv_slots = m.gcfg.conv_width - 1 + g.max_spec;
+
+                RadKVGroupDecl sdr = sd;
+                sdr.n_head_kv = m.gcfg_rep.n_head_v;
+                m.kv_state_rep = rad_decl_kv_group(b, nm.f("kv_gdn_state_rep"), &sdr);
+
+                RadKVGroupDecl cdr = cd;
+                cdr.n_head_kv = 2 * m.gcfg_rep.n_head_k + m.gcfg_rep.n_head_v;
+                m.kv_conv_rep = rad_decl_kv_group(b, nm.f("kv_gdn_conv_rep"), &cdr);
+                if (!m.kv_state_rep || !m.kv_conv_rep) return RAD_E_INVAL;
+                rad_note(b, "qwen4exp: hybrid GDN active (TP=%d prefill / replicated decode for T <= %lld)",
+                         g.world, (long long)m.gdn_rep_max_tok);
+            }
+        }
+
         /* ---- the QSA indexer's tail, which is state, not a buffer.
          *
          * It carries an unfinished block's raw index keys across steps, so it is indexed by
@@ -1107,6 +1150,71 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * int8 one. */
     m.a_go.q8_fed = m.trunk_i8;
     m.a_go.q8_rot = m.trunk_rot;
+
+    if (m.gdn_rep_max_tok > 0) {
+        const int64_t TR = m.gdn_rep_max_tok;
+        const int64_t conv_dim_r = m.gcfg_rep.conv_dim();
+        const int64_t v_dim_r    = m.gcfg_rep.v_dim();
+        Geom g_rep = g;
+        g_rep.max_tok = TR;
+        m.a_in_rep.x = decl_b(b, nm.f("gdn_in_rep"), g.act_dtype, {TR, conv_dim_r + v_dim_r});
+        RAD_ARCH_TRY(m.a_in_rep.declare_qs(b, nm, g_rep, "gdn_in_rep", conv_dim_r + v_dim_r));
+        m.b_ab_rep   = decl_b(b, nm.f("gdn_ab_rep"), g.act_dtype, {TR, m.gcfg_rep.ab_dim()});
+        m.b_gq_rep   = decl_b(b, nm.f("gdn_q_rep"),  g.act_dtype, {TR, m.gcfg_rep.n_head_k, m.gcfg_rep.head_k});
+        m.b_gk_rep   = decl_b(b, nm.f("gdn_k_rep"),  g.act_dtype, {TR, m.gcfg_rep.n_head_k, m.gcfg_rep.head_k});
+        m.b_gv_rep   = decl_b(b, nm.f("gdn_v_rep"),  g.act_dtype, {TR, m.gcfg_rep.n_head_v, m.gcfg_rep.head_v});
+        m.a_go_rep.x = decl_b(b, nm.f("gdn_o_rep"),  g.act_dtype, {TR, m.gcfg_rep.n_head_v, m.gcfg_rep.head_v});
+        RAD_ARCH_TRY(m.a_go_rep.declare_qs(b, nm, g_rep, "gdn_o_rep", v_dim_r, 0, m.trunk_i8));
+        m.a_go_rep.q8_fed = m.trunk_i8;
+        m.a_go_rep.q8_rot = m.trunk_rot;
+
+        /* Scratch buffers & ops for eager TP <-> replicated GDN state/conv synchronisation. */
+        const int64_t Smax = g.max_seqs > 0 ? g.max_seqs : 1;
+        const int64_t st_row = m.gcfg.n_head_v * m.gcfg.head_v * m.gcfg.head_k;
+        const int64_t cv_row = conv_dim * m.gdn_conv_slots;
+        const int64_t k_off_r = (int64_t)g.rank * m.gcfg.k_dim();
+        const int64_t v_off_r = (int64_t)g.rank * m.gcfg.v_dim();
+        const int64_t h_off_r = (int64_t)g.rank * m.gcfg.n_head_v;
+
+        m.b_gst_pack = decl_b(b, nm.f("gdn_st_pack"), RAD_F32,  {Smax, m.gcfg.n_head_v, m.gcfg.head_v, m.gcfg.head_k});
+        m.b_gst_gath = decl_b(b, nm.f("gdn_st_gath"), RAD_F32,  {Smax, m.gcfg_rep.n_head_v, m.gcfg.head_v, m.gcfg.head_k});
+        m.b_gcv_pack = decl_b(b, nm.f("gdn_cv_pack"), RAD_BF16, {Smax, conv_dim, m.gdn_conv_slots});
+        m.b_gcv_gath = decl_b(b, nm.f("gdn_cv_gath"), RAD_BF16, {Smax, conv_dim_r, m.gdn_conv_slots});
+
+        auto decl_xfer = [&](int mode, int kind) {
+            return RAD_OP(b, "gdn_state_xfer",
+                          RAD_PARAMS(RAD_INT("mode", mode), RAD_INT("kind", kind),
+                                     RAD_INT("world", g.world),
+                                     RAD_INT("k_off", kind == 0 ? 0 : k_off_r),
+                                     RAD_INT("k_cnt", kind == 0 ? 0 : m.gcfg.k_dim()),
+                                     RAD_INT("k_all", kind == 0 ? 0 : m.gcfg_rep.k_dim()),
+                                     RAD_INT("v_off", kind == 0 ? h_off_r : v_off_r),
+                                     RAD_INT("v_cnt", kind == 0 ? m.gcfg.n_head_v : m.gcfg.v_dim()),
+                                     RAD_INT("v_all", kind == 0 ? m.gcfg_rep.n_head_v : m.gcfg_rep.v_dim())),
+                          RAD_NOWEIGHTS);
+        };
+        m.op_gst_f2t    = decl_xfer(0, 0);
+        m.op_gst_pack   = rw(b, decl_xfer(1, 0), {}, {m.b_gst_pack});
+        m.op_gst_gath   = rw(b, RAD_OP(b, "all_gather",
+                                       RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                  RAD_RANGE("numel", st_row, Smax * st_row),
+                                                  RAD_STR("dtype", "f32"),
+                                                  RAD_INT("row", st_row)),
+                                       RAD_NOWEIGHTS),
+                             {m.b_gst_pack}, {m.b_gst_gath});
+        m.op_gst_unpack = rw(b, decl_xfer(2, 0), {m.b_gst_gath}, {});
+
+        m.op_gcv_f2t    = decl_xfer(0, 1);
+        m.op_gcv_pack   = rw(b, decl_xfer(1, 1), {}, {m.b_gcv_pack});
+        m.op_gcv_gath   = rw(b, RAD_OP(b, "all_gather",
+                                       RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                  RAD_RANGE("numel", cv_row, Smax * cv_row),
+                                                  RAD_STR("dtype", "bf16"),
+                                                  RAD_INT("row", cv_row)),
+                                       RAD_NOWEIGHTS),
+                             {m.b_gcv_pack}, {m.b_gcv_gath});
+        m.op_gcv_unpack = rw(b, decl_xfer(2, 1), {m.b_gcv_gath}, {});
+    }
 
     /* The model's expert count, not this rank's: the router is replicated and scores every
      * expert. */
@@ -1494,6 +1602,24 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.gdn.ar_out_take = lay.hc_mix.ar_take();
             RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, m.gcfg, (int)l, m.kv_state, m.kv_conv, gw, gs,
                                          false, false, kArNone, lay.hc_mix.op_ar_write != 0));
+            if (m.gdn_rep_max_tok > 0) {
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state_rep));
+                RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv_rep));
+                GdnQ::Wire gwr{};
+                gwr.x = m.b_h; gwr.h = m.a_x; gwr.in = m.a_in_rep; gwr.ab = m.b_ab_rep;
+                gwr.q = m.b_gq_rep; gwr.k = m.b_gk_rep; gwr.v = m.b_gv_rep; gwr.o = m.a_go_rep;
+                Geom g_rep = g;
+                g_rep.max_tok = m.gdn_rep_max_tok;
+                lay.gdn_rep.replicated  = true;
+                lay.gdn_rep.decode_only = true;
+                lay.gdn_rep.wtag        = "_rep";
+                lay.gdn_rep.tree        = lay.gdn.tree;
+                lay.gdn_rep.ab_lane     = lay.gdn.ab_lane;
+                lay.gdn_rep.first_gdn   = lay.gdn.first_gdn;
+                RAD_ARCH_TRY(lay.gdn_rep.declare(b, nm, g_rep, m.gcfg_rep, (int)l,
+                                                 m.kv_state_rep, m.kv_conv_rep, gwr, gs,
+                                                 false, false, kArNone, false));
+            }
         }
 
         HyperConn::Src ffns{};
@@ -1679,6 +1805,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.gdn.op_pf_out_v   = decl_prefetch(b, lay.gdn.out.w, kGdnOutPrefetchBytes,
                                                   kPrefetchBlocksVerify);
             lay.gdn.pf_out_v_rows = kVerifyRows;
+            if (m.gdn_rep_max_tok > 0 && lay.gdn_rep.out.w) {
+                lay.gdn_rep.op_pf_out   = decl_prefetch(b, lay.gdn_rep.out.w, kGdnOutPrefetchBytes);
+                lay.gdn_rep.pf_out_rows = kPrefetchRows;
+                lay.gdn_rep.pf_out_seqs = kGdnOutPrefetchSeqs;
+                lay.gdn_rep.op_pf_out_v   = decl_prefetch(b, lay.gdn_rep.out.w, kGdnOutPrefetchBytes,
+                                                          kPrefetchBlocksVerify);
+                lay.gdn_rep.pf_out_v_rows = kVerifyRows;
+            }
         }
         for (Layer& lay : m.layers) {
             if (!lay.mlp.w_router) continue;
@@ -2016,6 +2150,9 @@ static void issue_taps(RadCtx* c, const Model& m, int64_t li, int64_t T) {
     }
 }
 
+static void sync_gdn_pre_tp(RadCtx* c, const RadBatch* batch, const Model& m, int layer);
+static void sync_gdn_post_tp(RadCtx* c, const RadBatch* batch, const Model& m, int layer);
+
 static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok, R = m.piece_rows;
@@ -2075,8 +2212,11 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             l.qsa.step(c, l.attn.w.h, batch, pcu, l.attn.qsa_use(batch), qsa_first);
             if (l.qsa.on()) qsa_first = false;
             l.attn.step(c, batch, false, &pc);
+        } else {
+            if (m.gdn_rep_max_tok > 0) sync_gdn_pre_tp(c, batch, m, (int)li);
+            l.gdn.step(c, batch, false, &pc);
+            if (m.gdn_rep_max_tok > 0) sync_gdn_post_tp(c, batch, m, (int)li);
         }
-        else        l.gdn.step(c, batch, false, &pc);
         auto ar_mix = [&](int64_t p) {
             if (l.full) l.attn.issue_ar(c, r0(p), rn(p));
             else        l.gdn.issue_ar(c, r0(p), rn(p));
@@ -2133,6 +2273,76 @@ struct QsaSide {
     static void at(void* u, int) { ((QsaSide*)u)->one(); }
 };
 
+/* Eager state synchronisation helpers for hybrid TP-prefill / replicated-decode GDN layers.
+ * Before a TP prefill/mixed step: copy the local rank's head slice from the full replicated cache
+ * into the TP-sharded cache for any sequence with ctx_lens > 0 (multi-turn resume).
+ * After a TP prefill/mixed step: pack the updated TP slices, all_gather across all ranks, and
+ * unpack into the full replicated cache so subsequent replicated decode steps see the exact state. */
+static void sync_gdn_pre_tp(RadCtx* c, const RadBatch* batch, const Model& m, int layer) {
+    if (m.gdn_rep_max_tok <= 0 || batch->n_seq <= 0) return;
+    bool need = false;
+    if (batch->ctx_lens) {
+        for (int64_t s = 0; s < batch->n_seq; ++s) {
+            if (batch->ctx_lens[s] > 0) { need = true; break; }
+        }
+    }
+    if (!need) return;
+    const int64_t S = batch->n_seq;
+    const RadKVGroupBatch* st_f = kv_batch(batch, m.kv_state_rep);
+    const RadKVGroupBatch* st_t = kv_batch(batch, m.kv_state);
+    const RadKVGroupBatch* cv_f = kv_batch(batch, m.kv_conv_rep);
+    const RadKVGroupBatch* cv_t = kv_batch(batch, m.kv_conv);
+    if (st_f && st_t && st_f->state_index && st_t->state_index) {
+        const int64_t pf = st_f->state_index_pitch > 0 ? st_f->state_index_pitch : 1;
+        const int64_t pt = st_t->state_index_pitch > 0 ? st_t->state_index_pitch : 1;
+        RAD_ISSUE(c, m.op_gst_f2t,
+                  kv_cache(m.kv_state_rep, layer), kv_cache(m.kv_state, layer), RAD_NONE,
+                  praw2(st_f->state_index, RAD_I32, S, pf),
+                  praw2(st_t->state_index, RAD_I32, S, pt),
+                  praw(batch->ctx_lens, RAD_I32, S));
+    }
+    if (cv_f && cv_t && cv_f->state_index && cv_t->state_index) {
+        RAD_ISSUE(c, m.op_gcv_f2t,
+                  kv_cache(m.kv_conv_rep, layer), kv_cache(m.kv_conv, layer), RAD_NONE,
+                  praw(cv_f->state_index, RAD_I32, S),
+                  praw(cv_t->state_index, RAD_I32, S),
+                  praw(batch->ctx_lens, RAD_I32, S));
+    }
+}
+
+static void sync_gdn_post_tp(RadCtx* c, const RadBatch* batch, const Model& m, int layer) {
+    if (m.gdn_rep_max_tok <= 0 || batch->n_seq <= 0) return;
+    const int64_t S = batch->n_seq;
+    const RadKVGroupBatch* st_f = kv_batch(batch, m.kv_state_rep);
+    const RadKVGroupBatch* st_t = kv_batch(batch, m.kv_state);
+    const RadKVGroupBatch* cv_f = kv_batch(batch, m.kv_conv_rep);
+    const RadKVGroupBatch* cv_t = kv_batch(batch, m.kv_conv);
+    if (st_f && st_t && st_f->state_index && st_t->state_index) {
+        const int64_t pf = st_f->state_index_pitch > 0 ? st_f->state_index_pitch : 1;
+        const int64_t pt = st_t->state_index_pitch > 0 ? st_t->state_index_pitch : 1;
+        const int64_t st_row = m.gcfg.n_head_v * m.gcfg.head_v * m.gcfg.head_k;
+        RAD_ISSUE(c, m.op_gst_pack,
+                  RAD_NONE, kv_cache(m.kv_state, layer), brows(m.b_gst_pack, S),
+                  RAD_NONE, praw2(st_t->state_index, RAD_I32, S, pt), RAD_NONE);
+        RAD_ISSUE_N(c, m.op_gst_gath, S * st_row,
+                    brows(m.b_gst_pack, S), brows(m.b_gst_gath, S));
+        RAD_ISSUE(c, m.op_gst_unpack,
+                  kv_cache(m.kv_state_rep, layer), RAD_NONE, brows(m.b_gst_gath, S),
+                  praw2(st_f->state_index, RAD_I32, S, pf), RAD_NONE, RAD_NONE);
+    }
+    if (cv_f && cv_t && cv_f->state_index && cv_t->state_index) {
+        const int64_t cv_row = m.gcfg.conv_dim() * m.gdn_conv_slots;
+        RAD_ISSUE(c, m.op_gcv_pack,
+                  RAD_NONE, kv_cache(m.kv_conv, layer), brows(m.b_gcv_pack, S),
+                  RAD_NONE, praw(cv_t->state_index, RAD_I32, S), RAD_NONE);
+        RAD_ISSUE_N(c, m.op_gcv_gath, S * cv_row,
+                    brows(m.b_gcv_pack, S), brows(m.b_gcv_gath, S));
+        RAD_ISSUE(c, m.op_gcv_unpack,
+                  kv_cache(m.kv_conv_rep, layer), RAD_NONE, brows(m.b_gcv_gath, S),
+                  praw(cv_f->state_index, RAD_I32, S), RAD_NONE, RAD_NONE);
+    }
+}
+
 /* The trunk one stream at a time over the whole step: every step a span of 1 makes, and every
  * other where step_pipelined's conditions do not hold. */
 static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
@@ -2160,14 +2370,19 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
      * wherever anything between would read the stream. */
     const bool wfuse = !m.calib.on && !m.moecfg.calib && !dbg_resid_on();
     const HyperConn* pend = nullptr;
-    auto wflush = [&] { if (pend) { pend->write(c, T, 0, T); pend = nullptr; } };
-    auto wdefer = [&](const HyperConn& hcn) {
+    bool pend_skip_ar = false;
+    auto wflush = [&] {
+        if (pend) { pend->write(c, T, 0, T, pend_skip_ar); pend = nullptr; pend_skip_ar = false; }
+    };
+    auto wdefer = [&](const HyperConn& hcn, bool skip_ar = false) {
         wflush();
-        if (wfuse && !hcn.takes_ar(T)) pend = &hcn;
-        else hcn.write(c, T, 0, T);
+        if (wfuse && (skip_ar || !hcn.takes_ar(T))) { pend = &hcn; pend_skip_ar = skip_ar; }
+        else hcn.write(c, T, 0, T, skip_ar);
     };
     auto rd = [&](const HyperConn& hcn) {
-        if (pend && hcn.wread_takes(*pend, T, batch->ckpt_cut)) { hcn.wread(c, T); pend = nullptr; return; }
+        if (pend && hcn.wread_takes(*pend, T, batch->ckpt_cut, pend_skip_ar)) {
+            hcn.wread(c, T); pend = nullptr; pend_skip_ar = false; return;
+        }
         wflush();
         hcn.read_pieces(c, T, batch->ckpt_cut);
     };
@@ -2183,6 +2398,8 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
         /* The indexer runs first, since the attention reads its selection. The block's input is
          * already normed and quantised by the connection (`ext_in`), so `w.h` is final. */
+        const bool use_gdn_rep = !l.full && m.gdn_rep_max_tok > 0 &&
+                                 batch->phase == RAD_PHASE_DECODE && T <= m.gdn_rep_max_tok;
         if (l.full) {
             const int use = l.attn.qsa_use(batch);
             /* At decode heights within the exactness bound nothing of the layer reads the
@@ -2202,15 +2419,20 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
                 l.attn.step(c, batch);
             }
             if (l.qsa.on()) qsa_first = false;
+        } else if (use_gdn_rep) {
+            l.gdn_rep.step(c, batch);
+        } else {
+            if (m.gdn_rep_max_tok > 0) sync_gdn_pre_tp(c, batch, m, (int)li);
+            l.gdn.step(c, batch);
+            if (m.gdn_rep_max_tok > 0) sync_gdn_post_tp(c, batch, m, (int)li);
         }
-        else        l.gdn.step(c, batch);
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
         /* The router's weight, read beside the write's reduction and the read behind it. */
         if (batch->phase == RAD_PHASE_DECODE)
             prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
                                                                     : l.op_pf_router,
                             l.mlp.w_router, T);
-        wdefer(l.hc_mix);
+        wdefer(l.hc_mix, use_gdn_rep);
         if (!wfuse) dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
         rd(l.hc_ffn);
         l.mlp.step(c, batch);

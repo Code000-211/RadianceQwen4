@@ -2511,6 +2511,11 @@ SHAPE_FN(gdn_conv_update_tree) {
     return gdn_tree_shape(p, n_p, operand, out, 10, "gdn_conv_update_tree");
 }
 
+SHAPE_FN(gdn_state_xfer) {
+    (void)p; (void)n_p; (void)operand; (void)out;
+    return RAD_E_UNSUPPORTED;
+}
+
 SHAPE_FN(gdn_kkt_solve) {
     GdnGeom g;
     if (!gdn_geom(p, n_p, "M", &g)) return RAD_E_UNSUPPORTED;

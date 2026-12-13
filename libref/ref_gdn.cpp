@@ -1104,3 +1104,126 @@ int ref_gdn_conv_recurrent_update_tree(const RadArgs* a, RadStream) {
     if (!par || !par->data) return RAD_E_INVAL;
     return conv_recurrent_impl(a, par);
 }
+
+/* ------------------------------------------------------------------ gdn_state_xfer */
+/* Pack/unpack/copy between a full replicated GDN state/conv cache and a TP-sharded one so a
+ * TP-sharded prefill can synchronise its active sequence slots into a replicated decode cache via
+ * all_gather.
+ *
+ * Operands:
+ *   0: full     [n_slots_full, dim_full, ...]  (linear state or conv state)
+ *   1: tp       [n_slots_tp,   dim_tp,   ...]  (optional in mode 2)
+ *   2: scratch  [S, dim_scratch, ...]          (optional in mode 0; pack out in mode 1, gather in mode 2)
+ *   3: idx_full [S] or [S, pitch]  i32         (optional in mode 1)
+ *   4: idx_tp   [S] or [S, pitch]  i32         (optional in mode 2)
+ *   5: ctx_lens [S]                i32         (optional; mode 0 skips sequences with ctx_lens[s] == 0)
+ *
+ * Params:
+ *   mode   : 0 = full -> tp (local rank slice)
+ *            1 = tp   -> scratch (pack contiguous for all_gather)
+ *            2 = scratch -> full (unpack all_gather output into full slots)
+ *   kind   : 0 = linear state (1 contiguous slice [v_off, v_off + v_cnt))
+ *            1 = conv state   (3-part slice [q | k | v])
+ *   world  : world_size (used in mode 2, kind 1 to de-interleave per-rank [q_r | k_r | v_r])
+ *   k_off, k_cnt, k_all, v_off, v_cnt, v_all : slice offsets/extents along dim 1.
+ */
+int ref_gdn_state_xfer(const RadArgs* a, RadStream) {
+    const int mode  = (int)p_int(a, "mode", -1);
+    const int kind  = (int)p_int(a, "kind", 0);
+    const int world = (int)p_int(a, "world", 1);
+    const int64_t k_off = p_int(a, "k_off", 0);
+    const int64_t k_cnt = p_int(a, "k_cnt", 0);
+    const int64_t k_all = p_int(a, "k_all", 0);
+    const int64_t v_off = p_int(a, "v_off", 0);
+    const int64_t v_cnt = p_int(a, "v_cnt", 0);
+    const int64_t v_all = p_int(a, "v_all", 0);
+    if (mode < 0 || mode > 2 || (kind != 0 && kind != 1) || world < 1) return RAD_E_INVAL;
+
+    auto opt_t = [&](int i) -> const RadTensor* {
+        if (i >= a->n_t) return nullptr;
+        const RadTensor* t = t_in(a, i);
+        return (t && t->data) ? t : nullptr;
+    };
+    const RadTensor* full    = opt_t(0);
+    const RadTensor* tp      = opt_t(1);
+    const RadTensor* scratch = opt_t(2);
+    const RadTensor* idx_f   = opt_t(3);
+    const RadTensor* idx_t   = opt_t(4);
+    const RadTensor* ctx     = opt_t(5);
+
+    const RadTensor* idx_ref = (mode == 1) ? idx_t : idx_f;
+    if (!idx_ref || idx_ref->rank < 1) return RAD_E_INVAL;
+    const int64_t S = idx_ref->shape[0];
+    if (S <= 0) return RAD_OK;
+
+    const RadTensor* dt_ref = (mode == 1) ? tp : full;
+    if (!dt_ref || dt_ref->rank < 2) return RAD_E_INVAL;
+    const size_t eb = (dt_ref->dtype == RAD_F32) ? 4 : 2;
+    const int64_t inner = dt_ref->stride[1];
+    const size_t row_bytes = (size_t)inner * eb;
+
+    auto slot_of = [](const RadTensor* idx, int64_t s) -> int64_t {
+        const int64_t pitch = idx->rank >= 2 ? idx->stride[0] : 1;
+        return ((const int32_t*)idx->data)[s * pitch];
+    };
+    const int32_t* ctx_p = ctx ? (const int32_t*)ctx->data : nullptr;
+
+    const int64_t f_slot_stride = full ? full->stride[0] : 0;
+    const int64_t t_slot_stride = tp   ? tp->stride[0]   : 0;
+    const int64_t dim_tp   = (kind == 0) ? v_cnt : (2 * k_cnt + v_cnt);
+    const int64_t dim_full = (kind == 0) ? v_all : (2 * k_all + v_all);
+
+    for (int64_t s = 0; s < S; ++s) {
+        if (mode == 0) {
+            if (!full || !tp || !idx_f || !idx_t) return RAD_E_INVAL;
+            if (ctx_p && ctx_p[s] <= 0) continue;
+            const int64_t sf = slot_of(idx_f, s);
+            const int64_t st = slot_of(idx_t, s);
+            if (sf < 0 || st < 0) continue;
+            const uint8_t* src = (const uint8_t*)full->data + (size_t)(sf * f_slot_stride) * eb;
+            uint8_t*       dst = (uint8_t*)tp->data         + (size_t)(st * t_slot_stride) * eb;
+            if (kind == 0) {
+                std::memcpy(dst, src + (size_t)v_off * row_bytes, (size_t)v_cnt * row_bytes);
+            } else {
+                std::memcpy(dst, src + (size_t)k_off * row_bytes, (size_t)k_cnt * row_bytes);
+                std::memcpy(dst + (size_t)k_cnt * row_bytes,
+                            src + (size_t)(k_all + k_off) * row_bytes, (size_t)k_cnt * row_bytes);
+                std::memcpy(dst + (size_t)(2 * k_cnt) * row_bytes,
+                            src + (size_t)(2 * k_all + v_off) * row_bytes, (size_t)v_cnt * row_bytes);
+            }
+        } else if (mode == 1) {
+            if (!tp || !scratch || !idx_t) return RAD_E_INVAL;
+            const int64_t st = slot_of(idx_t, s);
+            uint8_t* dst = (uint8_t*)scratch->data + (size_t)(s * dim_tp) * row_bytes;
+            if (st < 0) {
+                std::memset(dst, 0, (size_t)dim_tp * row_bytes);
+                continue;
+            }
+            const uint8_t* src = (const uint8_t*)tp->data + (size_t)(st * t_slot_stride) * eb;
+            std::memcpy(dst, src, (size_t)dim_tp * row_bytes);
+        } else { /* mode == 2 */
+            if (!full || !scratch || !idx_f) return RAD_E_INVAL;
+            const int64_t sf = slot_of(idx_f, s);
+            if (sf < 0) continue;
+            const uint8_t* src = (const uint8_t*)scratch->data + (size_t)(s * dim_full) * row_bytes;
+            uint8_t*       dst = (uint8_t*)full->data          + (size_t)(sf * f_slot_stride) * eb;
+            if (kind == 0) {
+                std::memcpy(dst, src, (size_t)v_all * row_bytes);
+            } else {
+                const int64_t rk_k = k_all / world;
+                const int64_t rk_v = v_all / world;
+                const int64_t rk_dim = 2 * rk_k + rk_v;
+                for (int r = 0; r < world; ++r) {
+                    const uint8_t* rsrc = src + (size_t)(r * rk_dim) * row_bytes;
+                    std::memcpy(dst + (size_t)(r * rk_k) * row_bytes,
+                                rsrc, (size_t)rk_k * row_bytes);
+                    std::memcpy(dst + (size_t)(k_all + r * rk_k) * row_bytes,
+                                rsrc + (size_t)rk_k * row_bytes, (size_t)rk_k * row_bytes);
+                    std::memcpy(dst + (size_t)(2 * k_all + r * rk_v) * row_bytes,
+                                rsrc + (size_t)(2 * rk_k) * row_bytes, (size_t)rk_v * row_bytes);
+                }
+            }
+        }
+    }
+    return RAD_OK;
+}

@@ -4300,6 +4300,12 @@ ROW_DEV_NOTUNE("gdn_conv_recurrent_update_had_tree_k128_v128_bf16", "gdn_conv_re
     "as gdn_conv_recurrent_update_tree_k128_v128_bf16, the codes had_quant_act_i8g's over `o`",
     R4D_PRIO_ONLY, cGdnConvRecurrentUpdateTree, r4d_rad_gdn_conv_recurrent_update_had_tree),
 
+ROW_DEV_NOTUNE("gdn_state_xfer_hip", "gdn_state_xfer", "gdn",
+    "pack/unpack/slice copy between replicated and TP-sharded GDN state/conv caches",
+    "any S, any head count, F32/F16/BF16",
+    "exact byte copy",
+    R4D_PRIO_ONLY, nullptr, r4d_rad_gdn_state_xfer),
+
 
 /* ---------------------------------------------------------------- the gated residual --------
  * r4d_hc_bf16.hip. Three rows; the read is two launches behind one entry point, because `x`
