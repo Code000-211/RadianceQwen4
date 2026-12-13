@@ -47,6 +47,27 @@ All benchmarks measured in isolated solo runs (`6×1024`-token Production sampli
 
 ---
 
+## `4× R9700` (`TP=4`): Hybrid-GDN & QSA Context Parallelism (Opt-In)
+
+On `4× R9700` over PCIe 5.0 (no xGMI), standard `TP=4` issues `80` PCIe AllReduces per decode token (`2` per layer × `40` layers), which bottlenecks single-session decode relative to `TP=2`.
+
+1. **Phase 1 — Hybrid TP-Prefill / Replicated-Decode GDN (`RADIANCE_GDN_REP_DECODE=<max_tok>`):**
+   - **How it works:** All `30` Gated DeltaNet layers keep `TP=4` sharding during `RAD_PHASE_PREFILL` / `RAD_PHASE_MIXED` (preserving full `4×` prefill FLOPs) and switch dynamically to a **replicated decode path** (`RAD_SHARD_NONE`, `0` attention AllReduces) for `RAD_PHASE_DECODE` steps with `T <= max_tok` (covering single-token decode as well as MTP/DFlash2 verify steps).
+   - **Automatic `hc_write_read` Fusion:** Eliminating the `30` GDN AllReduces automatically unlocks `HyperConn::write` + `HyperConn::read` fusion (`hc_write_read`) between `hc_mix` and `hc_ffn` on every GDN layer.
+   - **Container-Compatible Dual Declaration & Eager State Sync:** Uses existing `.rad`/GGUF containers with no re-conversion. After any `TP=4` prefill/mixed step, active sequence slots in `kv_gdn_state` and `kv_gdn_conv` are synchronized across all ranks via `gdn_state_xfer` (`libref` + `libr4d/r4d_gdn_state_xfer.hip`) and `ar_gather_4rank`.
+   - **Usage:**
+     ```sh
+     # Baseline TP=4:
+     RADIANCE_GDN_REP_DECODE=0 build_gfx1201/bin/radiance ...
+     # Hybrid-GDN (TP=4 prefill, replicated GDN decode for T <= 32):
+     RADIANCE_GDN_REP_DECODE=32 build_gfx1201/bin/radiance ...
+     ```
+2. **Phase 2 — QSA Context Parallelism Foundation (`attn_cp_merge`):**
+   - At `world=4` with `n_head_kv=2`, Radiance pairs ranks `(0, 1)` on KV head `0` and `(2, 3)` on KV head `1` (`arch/common/rad_arch.h`), duplicating `50%` of the KV cache.
+   - Added the `attn_cp_merge` online-softmax FlashDecoding merge op (`libref/ref_attn.cpp`, `libr4d/r4d_attn_cp_merge.hip`, `abi/rad_op_schemas.h`) as the foundation for `TP=2 (Head) × CP=2 (Page)` QSA sharding to double effective KV-cache capacity on `4× R9700`.
+
+---
+
 ## Build & Run (`gfx1201`)
 
 ```sh
