@@ -114,6 +114,7 @@ set(R4D_UNITS
   "r4d_attn_window_small_h64|"
   "r4d_gdn_chunk_scan_k128_v128_c64_bf16|-mcumode"
   "r4d_gdn_state_xfer|"
+  "r4d_attn_cp_merge|"
   "r4d_gdn_kkt_solve_k128_c64_bf16|"
   "r4d_gdn_recurrent_update_k128_v128_bf16_fp32state|"
   # The hyper-connection gated residual (in place of pre-norm plus residual add). hc_read is two

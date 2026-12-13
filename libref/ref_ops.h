@@ -387,6 +387,7 @@ REF_OP_DECL(ref_gdn_recurrent_update_tree);
 REF_OP_DECL(ref_gdn_conv_recurrent_update_tree);
 REF_OP_DECL(ref_gdn_gated_rmsnorm);
 REF_OP_DECL(ref_gdn_state_xfer);
+REF_OP_DECL(ref_attn_cp_merge);
 
 /* ---- collectives */
 REF_OP_DECL(ref_all_reduce);

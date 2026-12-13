@@ -2516,6 +2516,11 @@ SHAPE_FN(gdn_state_xfer) {
     return RAD_E_UNSUPPORTED;
 }
 
+SHAPE_FN(attn_cp_merge) {
+    (void)p; (void)n_p; (void)operand; (void)out;
+    return RAD_E_UNSUPPORTED;
+}
+
 SHAPE_FN(gdn_kkt_solve) {
     GdnGeom g;
     if (!gdn_geom(p, n_p, "M", &g)) return RAD_E_UNSUPPORTED;

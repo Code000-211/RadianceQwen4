@@ -1950,3 +1950,50 @@ int ref_attn_umt5(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+/* 2-rank context-parallel FlashDecoding online-softmax merge:
+ * combines (o0, lse0) and (o1, lse1) in f32 and writes out. Handles -inf LSE cleanly. */
+int ref_attn_cp_merge(const RadArgs* a, RadStream) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const RadTensor* o0   = t_in(a, 0);
+    const RadTensor* lse0 = t_in(a, 1);
+    const RadTensor* o1   = t_in(a, 2);
+    const RadTensor* lse1 = t_in(a, 3);
+    const RadTensor* out  = t_in(a, 4);
+    if (!o0 || !lse0 || !o1 || !lse1 || !out) return RAD_E_INVAL;
+    if (!o0->data || !lse0->data || !o1->data || !lse1->data || !out->data) return RAD_E_INVAL;
+    const int64_t T = o0->shape[0];
+    const int64_t H = o0->rank >= 3 ? o0->shape[1] : p_int(a, "heads", 1);
+    const int64_t D = o0->rank >= 3 ? o0->shape[2] : p_int(a, "head_dim", o0->shape[1] / H);
+    if (T <= 0 || H <= 0 || D <= 0) return RAD_OK;
+
+    const float* l0p = (const float*)lse0->data;
+    const float* l1p = (const float*)lse1->data;
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t h = 0; h < H; ++h) {
+            const float a0 = l0p[t * H + h];
+            const float a1 = l1p[t * H + h];
+            float w0 = 0.0f, w1 = 0.0f;
+            if (!std::isfinite(a0) && !std::isfinite(a1)) {
+                w0 = 0.0f; w1 = 0.0f;
+            } else if (!std::isfinite(a1)) {
+                w0 = 1.0f; w1 = 0.0f;
+            } else if (!std::isfinite(a0)) {
+                w0 = 0.0f; w1 = 1.0f;
+            } else {
+                const float m = a0 > a1 ? a0 : a1;
+                const float e0 = std::exp(a0 - m);
+                const float e1 = std::exp(a1 - m);
+                const float inv = 1.0f / (e0 + e1);
+                w0 = e0 * inv;
+                w1 = e1 * inv;
+            }
+            const int64_t base = (t * H + h) * D;
+            for (int64_t d = 0; d < D; ++d) {
+                const float v = w0 * ldt(o0, base + d) + w1 * ldt(o1, base + d);
+                stt(out, base + d, v);
+            }
+        }
+    }
+    return RAD_OK;
+}

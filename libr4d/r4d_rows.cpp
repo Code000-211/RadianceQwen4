@@ -4306,6 +4306,12 @@ ROW_DEV_NOTUNE("gdn_state_xfer_hip", "gdn_state_xfer", "gdn",
     "exact byte copy",
     R4D_PRIO_ONLY, nullptr, r4d_rad_gdn_state_xfer),
 
+ROW_DEV_NOTUNE("attn_cp_merge_hip", "attn_cp_merge", "attn",
+    "2-rank context-parallel FlashDecoding online-softmax merge over (O, LSE)",
+    "any M, heads, head_dim, BF16/F16/F32",
+    "f32 online softmax merge",
+    R4D_PRIO_ONLY, nullptr, r4d_rad_attn_cp_merge),
+
 
 /* ---------------------------------------------------------------- the gated residual --------
  * r4d_hc_bf16.hip. Three rows; the read is two launches behind one entry point, because `x`
