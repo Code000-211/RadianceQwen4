@@ -1952,7 +1952,8 @@ int ref_attn_umt5(const RadArgs* a, RadStream) {
 }
 
 /* 2-rank context-parallel FlashDecoding online-softmax merge:
- * combines (o0, lse0) and (o1, lse1) in f32 and writes out. Handles -inf LSE cleanly. */
+ * combines (o0, lse0) and (o1, lse1) in f32 and writes out. Skips loading an empty CP rank
+ * (non-finite LSE) so NaN in an empty partial cannot contaminate out, and honours all strides. */
 int ref_attn_cp_merge(const RadArgs* a, RadStream) {
     if (!have(a, 5)) return RAD_E_INVAL;
     const RadTensor* o0   = t_in(a, 0);
@@ -1962,36 +1963,60 @@ int ref_attn_cp_merge(const RadArgs* a, RadStream) {
     const RadTensor* out  = t_in(a, 4);
     if (!o0 || !lse0 || !o1 || !lse1 || !out) return RAD_E_INVAL;
     if (!o0->data || !lse0->data || !o1->data || !lse1->data || !out->data) return RAD_E_INVAL;
+    if (o0->rank < 2 || o1->rank < 2 || out->rank < 2) return RAD_E_SHAPE;
+    if (lse0->dtype != RAD_F32 || lse1->dtype != RAD_F32) return RAD_E_DTYPE;
+
     const int64_t T = o0->shape[0];
     const int64_t H = o0->rank >= 3 ? o0->shape[1] : p_int(a, "heads", 1);
+    if (H <= 0) return RAD_E_SHAPE;
     const int64_t D = o0->rank >= 3 ? o0->shape[2] : p_int(a, "head_dim", o0->shape[1] / H);
-    if (T <= 0 || H <= 0 || D <= 0) return RAD_OK;
+    if (T <= 0 || D <= 0) return RAD_OK;
+
+    auto s3 = [&](const RadTensor* t, int64_t& s0, int64_t& s1, int64_t& s2) {
+        if (t->rank >= 3) { s0 = t->stride[0]; s1 = t->stride[1]; s2 = t->stride[2]; }
+        else              { s0 = t->stride[0]; s1 = D * t->stride[1]; s2 = t->stride[1]; }
+    };
+    auto s2 = [](const RadTensor* t, int64_t& st0, int64_t& st1) {
+        if (t->rank >= 2) { st0 = t->stride[0]; st1 = t->stride[1]; }
+        else              { st0 = t->stride[0]; st1 = 1; }
+    };
+    int64_t o0_s0, o0_s1, o0_s2, o1_s0, o1_s1, o1_s2, out_s0, out_s1, out_s2;
+    int64_t l0_s0, l0_s1, l1_s0, l1_s1;
+    s3(o0, o0_s0, o0_s1, o0_s2);
+    s3(o1, o1_s0, o1_s1, o1_s2);
+    s3(out, out_s0, out_s1, out_s2);
+    s2(lse0, l0_s0, l0_s1);
+    s2(lse1, l1_s0, l1_s1);
 
     const float* l0p = (const float*)lse0->data;
     const float* l1p = (const float*)lse1->data;
     for (int64_t t = 0; t < T; ++t) {
         for (int64_t h = 0; h < H; ++h) {
-            const float a0 = l0p[t * H + h];
-            const float a1 = l1p[t * H + h];
-            float w0 = 0.0f, w1 = 0.0f;
-            if (!std::isfinite(a0) && !std::isfinite(a1)) {
-                w0 = 0.0f; w1 = 0.0f;
-            } else if (!std::isfinite(a1)) {
-                w0 = 1.0f; w1 = 0.0f;
-            } else if (!std::isfinite(a0)) {
-                w0 = 0.0f; w1 = 1.0f;
+            const float a0 = l0p[t * l0_s0 + h * l0_s1];
+            const float a1 = l1p[t * l1_s0 + h * l1_s1];
+            const bool f0 = std::isfinite(a0);
+            const bool f1 = std::isfinite(a1);
+            const int64_t b0 = t * o0_s0 + h * o0_s1;
+            const int64_t b1 = t * o1_s0 + h * o1_s1;
+            const int64_t bo = t * out_s0 + h * out_s1;
+
+            if (!f0 && !f1) {
+                for (int64_t d = 0; d < D; ++d) stt(out, bo + d * out_s2, 0.0f);
+            } else if (f0 && !f1) {
+                for (int64_t d = 0; d < D; ++d) stt(out, bo + d * out_s2, ldt(o0, b0 + d * o0_s2));
+            } else if (!f0 && f1) {
+                for (int64_t d = 0; d < D; ++d) stt(out, bo + d * out_s2, ldt(o1, b1 + d * o1_s2));
             } else {
                 const float m = a0 > a1 ? a0 : a1;
                 const float e0 = std::exp(a0 - m);
                 const float e1 = std::exp(a1 - m);
                 const float inv = 1.0f / (e0 + e1);
-                w0 = e0 * inv;
-                w1 = e1 * inv;
-            }
-            const int64_t base = (t * H + h) * D;
-            for (int64_t d = 0; d < D; ++d) {
-                const float v = w0 * ldt(o0, base + d) + w1 * ldt(o1, base + d);
-                stt(out, base + d, v);
+                const float w0 = e0 * inv;
+                const float w1 = e1 * inv;
+                for (int64_t d = 0; d < D; ++d) {
+                    const float v = w0 * ldt(o0, b0 + d * o0_s2) + w1 * ldt(o1, b1 + d * o1_s2);
+                    stt(out, bo + d * out_s2, v);
+                }
             }
         }
     }

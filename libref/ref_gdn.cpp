@@ -1162,65 +1162,71 @@ int ref_gdn_state_xfer(const RadArgs* a, RadStream) {
     const int64_t inner = dt_ref->stride[1];
     const size_t row_bytes = (size_t)inner * eb;
 
-    auto slot_of = [](const RadTensor* idx, int64_t s) -> int64_t {
+    auto slot_of = [](const RadTensor* idx, int64_t s, int64_t col) -> int64_t {
         const int64_t pitch = idx->rank >= 2 ? idx->stride[0] : 1;
-        return ((const int32_t*)idx->data)[s * pitch];
+        return ((const int32_t*)idx->data)[s * pitch + col];
     };
     const int32_t* ctx_p = ctx ? (const int32_t*)ctx->data : nullptr;
 
     const int64_t f_slot_stride = full ? full->stride[0] : 0;
     const int64_t t_slot_stride = tp   ? tp->stride[0]   : 0;
+    const int64_t ref_pitch = (idx_ref->rank >= 2) ? idx_ref->stride[0] : 1;
+    const int64_t n_sub = (kind == 0 && ref_pitch >= 6) ? 2 : 1;
     const int64_t dim_tp   = (kind == 0) ? v_cnt : (2 * k_cnt + v_cnt);
     const int64_t dim_full = (kind == 0) ? v_all : (2 * k_all + v_all);
 
     for (int64_t s = 0; s < S; ++s) {
-        if (mode == 0) {
-            if (!full || !tp || !idx_f || !idx_t) return RAD_E_INVAL;
-            if (ctx_p && ctx_p[s] <= 0) continue;
-            const int64_t sf = slot_of(idx_f, s);
-            const int64_t st = slot_of(idx_t, s);
-            if (sf < 0 || st < 0) continue;
-            const uint8_t* src = (const uint8_t*)full->data + (size_t)(sf * f_slot_stride) * eb;
-            uint8_t*       dst = (uint8_t*)tp->data         + (size_t)(st * t_slot_stride) * eb;
-            if (kind == 0) {
-                std::memcpy(dst, src + (size_t)v_off * row_bytes, (size_t)v_cnt * row_bytes);
-            } else {
-                std::memcpy(dst, src + (size_t)k_off * row_bytes, (size_t)k_cnt * row_bytes);
-                std::memcpy(dst + (size_t)k_cnt * row_bytes,
-                            src + (size_t)(k_all + k_off) * row_bytes, (size_t)k_cnt * row_bytes);
-                std::memcpy(dst + (size_t)(2 * k_cnt) * row_bytes,
-                            src + (size_t)(2 * k_all + v_off) * row_bytes, (size_t)v_cnt * row_bytes);
-            }
-        } else if (mode == 1) {
-            if (!tp || !scratch || !idx_t) return RAD_E_INVAL;
-            const int64_t st = slot_of(idx_t, s);
-            uint8_t* dst = (uint8_t*)scratch->data + (size_t)(s * dim_tp) * row_bytes;
-            if (st < 0) {
-                std::memset(dst, 0, (size_t)dim_tp * row_bytes);
-                continue;
-            }
-            const uint8_t* src = (const uint8_t*)tp->data + (size_t)(st * t_slot_stride) * eb;
-            std::memcpy(dst, src, (size_t)dim_tp * row_bytes);
-        } else { /* mode == 2 */
-            if (!full || !scratch || !idx_f) return RAD_E_INVAL;
-            const int64_t sf = slot_of(idx_f, s);
-            if (sf < 0) continue;
-            const uint8_t* src = (const uint8_t*)scratch->data + (size_t)(s * dim_full) * row_bytes;
-            uint8_t*       dst = (uint8_t*)full->data          + (size_t)(sf * f_slot_stride) * eb;
-            if (kind == 0) {
-                std::memcpy(dst, src, (size_t)v_all * row_bytes);
-            } else {
-                const int64_t rk_k = k_all / world;
-                const int64_t rk_v = v_all / world;
-                const int64_t rk_dim = 2 * rk_k + rk_v;
-                for (int r = 0; r < world; ++r) {
-                    const uint8_t* rsrc = src + (size_t)(r * rk_dim) * row_bytes;
-                    std::memcpy(dst + (size_t)(r * rk_k) * row_bytes,
-                                rsrc, (size_t)rk_k * row_bytes);
-                    std::memcpy(dst + (size_t)(k_all + r * rk_k) * row_bytes,
-                                rsrc + (size_t)rk_k * row_bytes, (size_t)rk_k * row_bytes);
-                    std::memcpy(dst + (size_t)(2 * k_all + r * rk_v) * row_bytes,
-                                rsrc + (size_t)(2 * rk_k) * row_bytes, (size_t)rk_v * row_bytes);
+        for (int64_t sub = 0; sub < n_sub; ++sub) {
+            const int64_t col = sub == 0 ? 0 : 3;
+            const int64_t sb  = s * n_sub + sub;
+            if (mode == 0) {
+                if (!full || !tp || !idx_f || !idx_t) return RAD_E_INVAL;
+                if (ctx_p && ctx_p[s] <= 0) continue;
+                const int64_t sf = slot_of(idx_f, s, col);
+                const int64_t st = slot_of(idx_t, s, col);
+                if (sf < 0 || st < 0) continue;
+                const uint8_t* src = (const uint8_t*)full->data + (size_t)(sf * f_slot_stride) * eb;
+                uint8_t*       dst = (uint8_t*)tp->data         + (size_t)(st * t_slot_stride) * eb;
+                if (kind == 0) {
+                    std::memcpy(dst, src + (size_t)v_off * row_bytes, (size_t)v_cnt * row_bytes);
+                } else {
+                    std::memcpy(dst, src + (size_t)k_off * row_bytes, (size_t)k_cnt * row_bytes);
+                    std::memcpy(dst + (size_t)k_cnt * row_bytes,
+                                src + (size_t)(k_all + k_off) * row_bytes, (size_t)k_cnt * row_bytes);
+                    std::memcpy(dst + (size_t)(2 * k_cnt) * row_bytes,
+                                src + (size_t)(2 * k_all + v_off) * row_bytes, (size_t)v_cnt * row_bytes);
+                }
+            } else if (mode == 1) {
+                if (!tp || !scratch || !idx_t) return RAD_E_INVAL;
+                const int64_t st = slot_of(idx_t, s, col);
+                uint8_t* dst = (uint8_t*)scratch->data + (size_t)(sb * dim_tp) * row_bytes;
+                if (st < 0) {
+                    std::memset(dst, 0, (size_t)dim_tp * row_bytes);
+                    continue;
+                }
+                const uint8_t* src = (const uint8_t*)tp->data + (size_t)(st * t_slot_stride) * eb;
+                std::memcpy(dst, src, (size_t)dim_tp * row_bytes);
+            } else { /* mode == 2 */
+                if (!full || !scratch || !idx_f) return RAD_E_INVAL;
+                const int64_t sf = slot_of(idx_f, s, col);
+                if (sf < 0) continue;
+                const uint8_t* src = (const uint8_t*)scratch->data + (size_t)(sb * dim_full) * row_bytes;
+                uint8_t*       dst = (uint8_t*)full->data          + (size_t)(sf * f_slot_stride) * eb;
+                if (kind == 0) {
+                    std::memcpy(dst, src, (size_t)v_all * row_bytes);
+                } else {
+                    const int64_t rk_k = k_all / world;
+                    const int64_t rk_v = v_all / world;
+                    const int64_t rk_dim = 2 * rk_k + rk_v;
+                    for (int r = 0; r < world; ++r) {
+                        const uint8_t* rsrc = src + (size_t)(r * rk_dim) * row_bytes;
+                        std::memcpy(dst + (size_t)(r * rk_k) * row_bytes,
+                                    rsrc, (size_t)rk_k * row_bytes);
+                        std::memcpy(dst + (size_t)(k_all + r * rk_k) * row_bytes,
+                                    rsrc + (size_t)rk_k * row_bytes, (size_t)rk_k * row_bytes);
+                        std::memcpy(dst + (size_t)(2 * k_all + r * rk_v) * row_bytes,
+                                    rsrc + (size_t)(2 * rk_k) * row_bytes, (size_t)rk_v * row_bytes);
+                    }
                 }
             }
         }

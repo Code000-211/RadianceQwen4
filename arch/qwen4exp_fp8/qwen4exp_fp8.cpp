@@ -1168,18 +1168,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.a_go_rep.q8_fed = m.trunk_i8;
         m.a_go_rep.q8_rot = m.trunk_rot;
 
-        /* Scratch buffers & ops for eager TP <-> replicated GDN state/conv synchronisation. */
+        /* Scratch buffers & ops for eager TP <-> replicated GDN state/conv synchronisation.
+         * Declared RAD_BUF_PERSIST so the arena planner keeps them live across all layers
+         * (their ops are declared once here before layer 0). Anchor-mode speculation (max_spec > 0)
+         * transfers 2 physical slots per sequence (anchor col 0 + replay factors col 3). */
         const int64_t Smax = g.max_seqs > 0 ? g.max_seqs : 1;
+        const int64_t n_sub_max = g.max_spec > 0 ? 2 : 1;
         const int64_t st_row = m.gcfg.n_head_v * m.gcfg.head_v * m.gcfg.head_k;
         const int64_t cv_row = conv_dim * m.gdn_conv_slots;
         const int64_t k_off_r = (int64_t)g.rank * m.gcfg.k_dim();
         const int64_t v_off_r = (int64_t)g.rank * m.gcfg.v_dim();
         const int64_t h_off_r = (int64_t)g.rank * m.gcfg.n_head_v;
 
-        m.b_gst_pack = decl_b(b, nm.f("gdn_st_pack"), RAD_F32,  {Smax, m.gcfg.n_head_v, m.gcfg.head_v, m.gcfg.head_k});
-        m.b_gst_gath = decl_b(b, nm.f("gdn_st_gath"), RAD_F32,  {Smax, m.gcfg_rep.n_head_v, m.gcfg.head_v, m.gcfg.head_k});
-        m.b_gcv_pack = decl_b(b, nm.f("gdn_cv_pack"), RAD_BF16, {Smax, conv_dim, m.gdn_conv_slots});
-        m.b_gcv_gath = decl_b(b, nm.f("gdn_cv_gath"), RAD_BF16, {Smax, conv_dim_r, m.gdn_conv_slots});
+        m.b_gst_pack = decl_b(b, nm.f("gdn_st_pack"), RAD_F32,  {Smax * n_sub_max, m.gcfg.n_head_v, m.gcfg.head_v, m.gcfg.head_k}, RAD_BUF_PERSIST);
+        m.b_gst_gath = decl_b(b, nm.f("gdn_st_gath"), RAD_F32,  {Smax * n_sub_max, m.gcfg_rep.n_head_v, m.gcfg.head_v, m.gcfg.head_k}, RAD_BUF_PERSIST);
+        m.b_gcv_pack = decl_b(b, nm.f("gdn_cv_pack"), RAD_BF16, {Smax, conv_dim, m.gdn_conv_slots}, RAD_BUF_PERSIST);
+        m.b_gcv_gath = decl_b(b, nm.f("gdn_cv_gath"), RAD_BF16, {Smax, conv_dim_r, m.gdn_conv_slots}, RAD_BUF_PERSIST);
 
         auto decl_xfer = [&](int mode, int kind) {
             return RAD_OP(b, "gdn_state_xfer",
@@ -1197,7 +1201,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.op_gst_pack   = rw(b, decl_xfer(1, 0), {}, {m.b_gst_pack});
         m.op_gst_gath   = rw(b, RAD_OP(b, "all_gather",
                                        RAD_PARAMS(RAD_INT("world_size", g.world),
-                                                  RAD_RANGE("numel", st_row, Smax * st_row),
+                                                  RAD_RANGE("numel", st_row, Smax * n_sub_max * st_row),
                                                   RAD_STR("dtype", "f32"),
                                                   RAD_INT("row", st_row)),
                                        RAD_NOWEIGHTS),
@@ -2086,6 +2090,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 static bool pipelined(const Model& m, int64_t T) {
     const int64_t R = m.piece_rows;
     if (!m.pipe_on || R <= 0 || T <= R) return false;
+    /* Hybrid-GDN issues state all_gathers on lane 0; keep prefill on step_serial so all
+     * collectives stay on one lane (ctx.h lane-1 contract). */
+    if (m.gdn_rep_max_tok > 0) return false;
     if (m.moecfg.calib || m.calib.on || dbg_resid_on() || !m.op_embed_ar) return false;
     for (const Layer& l : m.layers) {
         if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
@@ -2212,11 +2219,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             l.qsa.step(c, l.attn.w.h, batch, pcu, l.attn.qsa_use(batch), qsa_first);
             if (l.qsa.on()) qsa_first = false;
             l.attn.step(c, batch, false, &pc);
-        } else {
-            if (m.gdn_rep_max_tok > 0) sync_gdn_pre_tp(c, batch, m, (int)li);
-            l.gdn.step(c, batch, false, &pc);
-            if (m.gdn_rep_max_tok > 0) sync_gdn_post_tp(c, batch, m, (int)li);
         }
+        else        l.gdn.step(c, batch, false, &pc);
         auto ar_mix = [&](int64_t p) {
             if (l.full) l.attn.issue_ar(c, r0(p), rn(p));
             else        l.gdn.issue_ar(c, r0(p), rn(p));
@@ -2274,19 +2278,14 @@ struct QsaSide {
 };
 
 /* Eager state synchronisation helpers for hybrid TP-prefill / replicated-decode GDN layers.
- * Before a TP prefill/mixed step: copy the local rank's head slice from the full replicated cache
- * into the TP-sharded cache for any sequence with ctx_lens > 0 (multi-turn resume).
- * After a TP prefill/mixed step: pack the updated TP slices, all_gather across all ranks, and
- * unpack into the full replicated cache so subsequent replicated decode steps see the exact state. */
+ * Before a TP prefill/mixed step: unconditionally issue the full -> tp slice copy and let the
+ * device kernel filter `ctx_lens[s] <= 0` (batch->ctx_lens is a device pointer, never dereferenced
+ * on the host).
+ * After a TP prefill/mixed step: pack the updated TP slices (both anchor col 0 and speculative
+ * replay col 3 when state_index_pitch >= 6), all_gather across all ranks, and unpack into the full
+ * replicated cache so subsequent replicated decode steps see the exact state. */
 static void sync_gdn_pre_tp(RadCtx* c, const RadBatch* batch, const Model& m, int layer) {
-    if (m.gdn_rep_max_tok <= 0 || batch->n_seq <= 0) return;
-    bool need = false;
-    if (batch->ctx_lens) {
-        for (int64_t s = 0; s < batch->n_seq; ++s) {
-            if (batch->ctx_lens[s] > 0) { need = true; break; }
-        }
-    }
-    if (!need) return;
+    if (m.gdn_rep_max_tok <= 0 || batch->n_seq <= 0 || !batch->ctx_lens) return;
     const int64_t S = batch->n_seq;
     const RadKVGroupBatch* st_f = kv_batch(batch, m.kv_state_rep);
     const RadKVGroupBatch* st_t = kv_batch(batch, m.kv_state);
@@ -2320,14 +2319,15 @@ static void sync_gdn_post_tp(RadCtx* c, const RadBatch* batch, const Model& m, i
     if (st_f && st_t && st_f->state_index && st_t->state_index) {
         const int64_t pf = st_f->state_index_pitch > 0 ? st_f->state_index_pitch : 1;
         const int64_t pt = st_t->state_index_pitch > 0 ? st_t->state_index_pitch : 1;
+        const int64_t n_sub = (pt >= 6) ? 2 : 1;
         const int64_t st_row = m.gcfg.n_head_v * m.gcfg.head_v * m.gcfg.head_k;
         RAD_ISSUE(c, m.op_gst_pack,
-                  RAD_NONE, kv_cache(m.kv_state, layer), brows(m.b_gst_pack, S),
+                  RAD_NONE, kv_cache(m.kv_state, layer), brows(m.b_gst_pack, S * n_sub),
                   RAD_NONE, praw2(st_t->state_index, RAD_I32, S, pt), RAD_NONE);
-        RAD_ISSUE_N(c, m.op_gst_gath, S * st_row,
-                    brows(m.b_gst_pack, S), brows(m.b_gst_gath, S));
+        RAD_ISSUE_N(c, m.op_gst_gath, S * n_sub * st_row,
+                    brows(m.b_gst_pack, S * n_sub), brows(m.b_gst_gath, S * n_sub));
         RAD_ISSUE(c, m.op_gst_unpack,
-                  kv_cache(m.kv_state_rep, layer), RAD_NONE, brows(m.b_gst_gath, S),
+                  kv_cache(m.kv_state_rep, layer), RAD_NONE, brows(m.b_gst_gath, S * n_sub),
                   praw2(st_f->state_index, RAD_I32, S, pf), RAD_NONE, RAD_NONE);
     }
     if (cv_f && cv_t && cv_f->state_index && cv_t->state_index) {
@@ -2342,6 +2342,19 @@ static void sync_gdn_post_tp(RadCtx* c, const RadBatch* batch, const Model& m, i
                   praw(cv_f->state_index, RAD_I32, S), RAD_NONE, RAD_NONE);
     }
 }
+
+struct GdnCkptSync {
+    RadCtx*         c;
+    const RadBatch* batch;
+    const Model*    m;
+    int             layer;
+    static void run(void* u) {
+        const GdnCkptSync* s = (const GdnCkptSync*)u;
+        sync_gdn_post_tp(s->c, s->batch, *s->m, s->layer);
+        rad_ckpt_snap(s->c, s->m->kv_state_rep, s->layer);
+        rad_ckpt_snap(s->c, s->m->kv_conv_rep, s->layer);
+    }
+};
 
 /* The trunk one stream at a time over the whole step: every step a span of 1 makes, and every
  * other where step_pipelined's conditions do not hold. */
@@ -2422,9 +2435,14 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         } else if (use_gdn_rep) {
             l.gdn_rep.step(c, batch);
         } else {
-            if (m.gdn_rep_max_tok > 0) sync_gdn_pre_tp(c, batch, m, (int)li);
-            l.gdn.step(c, batch);
-            if (m.gdn_rep_max_tok > 0) sync_gdn_post_tp(c, batch, m, (int)li);
+            if (m.gdn_rep_max_tok > 0) {
+                sync_gdn_pre_tp(c, batch, m, (int)li);
+                GdnCkptSync cs{c, batch, &m, (int)li};
+                l.gdn.step(c, batch, true, nullptr, GdnCkptSync::run, &cs);
+                sync_gdn_post_tp(c, batch, m, (int)li);
+            } else {
+                l.gdn.step(c, batch);
+            }
         }
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
         /* The router's weight, read beside the write's reduction and the read behind it. */

@@ -3,18 +3,15 @@
 // Operands:
 //   0: full     [n_slots_full, dim_full, ...]  (F32, F16, or BF16)
 //   1: tp       [n_slots_tp,   dim_tp,   ...]  (optional in mode 2)
-//   2: scratch  [S, dim_scratch, ...]          (optional in mode 0)
+//   2: scratch  [S * n_sub, dim_scratch, ...]  (optional in mode 0)
 //   3: idx_full [S] or [S, pitch]  i32         (optional in mode 1)
 //   4: idx_tp   [S] or [S, pitch]  i32         (optional in mode 2)
 //   5: ctx_lens [S]                i32         (optional; mode 0 skips ctx_lens[s] <= 0)
 //
-// Params:
-//   mode : 0 = full -> tp (local rank slice)
-//          1 = tp   -> scratch (pack contiguous for all_gather)
-//          2 = scratch -> full (unpack all_gather output into full slots)
-//   kind : 0 = linear state (1 contiguous slice [v_off, v_off + v_cnt))
-//          1 = conv state   (3-part slice [q | k | v])
-//   world, k_off, k_cnt, k_all, v_off, v_cnt, v_all
+// Anchor-mode speculation (kind == 0 and idx pitch >= 6): cols 0..2 name the anchor slot and
+// cols 3..5 name the second physical slot holding speculative replay factors. Both physical slots
+// (sub = 0 -> col 0, sub = 1 -> col 3) are transferred so switching between replicated and TP
+// preserves accepted-token replay state.
 
 #include "r4d_plugin.h"
 #include <hip/hip_runtime.h>
@@ -26,7 +23,6 @@ static __device__ __forceinline__ void copy_bytes_block(uint8_t* __restrict__ ds
                                                         const uint8_t* __restrict__ src,
                                                         size_t nbytes,
                                                         int tid, int nthr) {
-    // 16-byte vectorised path when aligned, fallback to 2-byte / 1-byte.
     if (((uintptr_t)dst & 15u) == 0 && ((uintptr_t)src & 15u) == 0 && (nbytes & 15u) == 0) {
         const size_t n16 = nbytes >> 4;
         uint4* __restrict__ d16 = (uint4*)dst;
@@ -55,8 +51,7 @@ static __device__ __forceinline__ void zero_bytes_block(uint8_t* __restrict__ ds
     }
 }
 
-// Grid: (dim_work, S, 1), Block: (256, 1, 1).
-// Each workgroup handles one channel/head row for one sequence s.
+// Grid: (dim_work, S * n_sub, 1), Block: (256, 1, 1).
 __global__ __launch_bounds__(256)
 void r4d_gdn_state_xfer_kernel(
     uint8_t* __restrict__ full_p,
@@ -65,14 +60,17 @@ void r4d_gdn_state_xfer_kernel(
     const int32_t* __restrict__ idx_f,
     const int32_t* __restrict__ idx_t,
     const int32_t* __restrict__ ctx_p,
-    int64_t pitch_f, int64_t pitch_t,
+    int64_t pitch_f, int64_t pitch_t, int n_sub,
     int64_t f_slot_bytes, int64_t t_slot_bytes,
     size_t row_bytes,
     int mode, int kind, int world,
     int64_t k_off, int64_t k_cnt, int64_t k_all,
     int64_t v_off, int64_t v_cnt, int64_t v_all) {
     const int64_t row = (int64_t)blockIdx.x;
-    const int64_t s   = (int64_t)blockIdx.y;
+    const int64_t sb  = (int64_t)blockIdx.y;
+    const int64_t s   = sb / n_sub;
+    const int64_t sub = sb - s * n_sub;
+    const int64_t col = sub == 0 ? 0 : 3;
     const int tid  = (int)threadIdx.x;
     const int nthr = (int)blockDim.x;
 
@@ -80,10 +78,9 @@ void r4d_gdn_state_xfer_kernel(
     const int64_t dim_full = (kind == 0) ? v_all : (2 * k_all + v_all);
 
     if (mode == 0) {
-        // full -> tp (local rank slice)
         if (ctx_p && ctx_p[s] <= 0) return;
-        const int64_t sf = idx_f[s * pitch_f];
-        const int64_t st = idx_t[s * pitch_t];
+        const int64_t sf = idx_f[s * pitch_f + col];
+        const int64_t st = idx_t[s * pitch_t + col];
         if (sf < 0 || st < 0) return;
         int64_t src_row = 0;
         if (kind == 0) {
@@ -99,9 +96,8 @@ void r4d_gdn_state_xfer_kernel(
         uint8_t*       dst = tp_p   + (size_t)st * (size_t)t_slot_bytes + (size_t)row * row_bytes;
         copy_bytes_block(dst, src, row_bytes, tid, nthr);
     } else if (mode == 1) {
-        // tp -> scratch (pack contiguous for all_gather)
-        const int64_t st = idx_t[s * pitch_t];
-        uint8_t* dst = scratch_p + (size_t)(s * dim_tp + row) * row_bytes;
+        const int64_t st = idx_t[s * pitch_t + col];
+        uint8_t* dst = scratch_p + (size_t)(sb * dim_tp + row) * row_bytes;
         if (st < 0) {
             zero_bytes_block(dst, row_bytes, tid, nthr);
             return;
@@ -109,12 +105,10 @@ void r4d_gdn_state_xfer_kernel(
         const uint8_t* src = tp_p + (size_t)st * (size_t)t_slot_bytes + (size_t)row * row_bytes;
         copy_bytes_block(dst, src, row_bytes, tid, nthr);
     } else {
-        // mode == 2: scratch -> full (unpack all_gather output)
-        const int64_t sf = idx_f[s * pitch_f];
+        const int64_t sf = idx_f[s * pitch_f + col];
         if (sf < 0) return;
         int64_t dst_row = row;
         if (kind == 1) {
-            // scratch holds [rank0(q0,k0,v0), rank1(q1,k1,v1), ...]
             const int64_t rk_k = k_all / world;
             const int64_t rk_v = v_all / world;
             const int64_t rk_dim = 2 * rk_k + rk_v;
@@ -128,7 +122,7 @@ void r4d_gdn_state_xfer_kernel(
                 dst_row = 2 * k_all + r * rk_v + (local - 2 * rk_k);
             }
         }
-        const uint8_t* src = scratch_p + (size_t)(s * dim_full + row) * row_bytes;
+        const uint8_t* src = scratch_p + (size_t)(sb * dim_full + row) * row_bytes;
         uint8_t*       dst = full_p    + (size_t)sf * (size_t)f_slot_bytes + (size_t)dst_row * row_bytes;
         copy_bytes_block(dst, src, row_bytes, tid, nthr);
     }
@@ -137,15 +131,15 @@ void r4d_gdn_state_xfer_kernel(
 } // namespace
 
 extern "C" int r4d_rad_gdn_state_xfer(const RadArgs* a, RadStream s) {
-    const int mode  = (int)r4d_geti(a, "mode", -1);
-    const int kind  = (int)r4d_geti(a, "kind", 0);
-    const int world = (int)r4d_geti(a, "world", 1);
-    const int64_t k_off = r4d_geti(a, "k_off", 0);
-    const int64_t k_cnt = r4d_geti(a, "k_cnt", 0);
-    const int64_t k_all = r4d_geti(a, "k_all", 0);
-    const int64_t v_off = r4d_geti(a, "v_off", 0);
-    const int64_t v_cnt = r4d_geti(a, "v_cnt", 0);
-    const int64_t v_all = r4d_geti(a, "v_all", 0);
+    const int mode  = (int)r4d_geti_or(a, "mode", -1);
+    const int kind  = (int)r4d_geti_or(a, "kind", 0);
+    const int world = (int)r4d_geti_or(a, "world", 1);
+    const int64_t k_off = r4d_geti_or(a, "k_off", 0);
+    const int64_t k_cnt = r4d_geti_or(a, "k_cnt", 0);
+    const int64_t k_all = r4d_geti_or(a, "k_all", 0);
+    const int64_t v_off = r4d_geti_or(a, "v_off", 0);
+    const int64_t v_cnt = r4d_geti_or(a, "v_cnt", 0);
+    const int64_t v_all = r4d_geti_or(a, "v_all", 0);
     if (mode < 0 || mode > 2 || (kind != 0 && kind != 1) || world < 1) return R4D_NO(RAD_E_INVAL);
 
     const RadTensor* full    = r4d_opt(a, 0);
@@ -169,13 +163,15 @@ extern "C" int r4d_rad_gdn_state_xfer(const RadArgs* a, RadStream s) {
     const int64_t t_slot_bytes = tp   ? (int64_t)((size_t)tp->stride[0] * eb)   : 0;
     const int64_t pitch_f = (idx_f && idx_f->rank >= 2) ? idx_f->stride[0] : 1;
     const int64_t pitch_t = (idx_t && idx_t->rank >= 2) ? idx_t->stride[0] : 1;
+    const int64_t ref_pitch = (mode == 1) ? pitch_t : pitch_f;
+    const int n_sub = (kind == 0 && ref_pitch >= 6) ? 2 : 1;
 
     const int64_t dim_tp   = (kind == 0) ? v_cnt : (2 * k_cnt + v_cnt);
     const int64_t dim_full = (kind == 0) ? v_all : (2 * k_all + v_all);
     const int64_t dim_work = (mode == 2) ? dim_full : dim_tp;
     if (dim_work <= 0) return RAD_OK;
 
-    dim3 grid((unsigned)dim_work, (unsigned)S, 1u);
+    dim3 grid((unsigned)dim_work, (unsigned)(S * n_sub), 1u);
     dim3 blk(256u, 1u, 1u);
     hipLaunchKernelGGL(
         r4d_gdn_state_xfer_kernel, grid, blk, 0, (hipStream_t)s,
@@ -185,7 +181,7 @@ extern "C" int r4d_rad_gdn_state_xfer(const RadArgs* a, RadStream s) {
         idx_f ? (const int32_t*)idx_f->data : nullptr,
         idx_t ? (const int32_t*)idx_t->data : nullptr,
         ctx ? (const int32_t*)ctx->data : nullptr,
-        pitch_f, pitch_t, f_slot_bytes, t_slot_bytes, row_bytes,
+        pitch_f, pitch_t, n_sub, f_slot_bytes, t_slot_bytes, row_bytes,
         mode, kind, world, k_off, k_cnt, k_all, v_off, v_cnt, v_all);
-    return R4D_RAW(hipGetLastError() == hipSuccess ? 0 : -1);
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

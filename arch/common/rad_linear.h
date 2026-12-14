@@ -1531,7 +1531,9 @@ inline rad_op LinearQ::decl_gemm_q(RadBuilder* b, int64_t lo, int64_t hi, int64_
 inline int decl_w8h_views(RadBuilder* b, const char* wn, const char* sn, const RadEncoding& enc,
                           int64_t N, int64_t K, int64_t wg, bool asym, int access, int shard,
                           RadWeightGroup grp, const RowParts& rp, rad_weight* w_out,
-                          rad_weight* ws_out, bool* two_out = nullptr, int64_t* w_rb_out = nullptr) {
+                          rad_weight* ws_out, bool* two_out = nullptr, int64_t* w_rb_out = nullptr,
+                          const char* stored = nullptr) {
+    const char* sw = stored ? stored : wn;
     const W8hForm form = linear_w8h_form(enc);
     const RadEncPlane* tpl = rad_enc_plane(&enc, "trellis");
     if (w_rb_out) *w_rb_out = (form == W8hForm::Trellis && tpl && tpl->block[1] > 1) ? tpl->block[1] : 0;
@@ -1544,17 +1546,17 @@ inline int decl_w8h_views(RadBuilder* b, const char* wn, const char* sn, const R
     const bool iq8r = linear_is_iq8r(enc);
     const bool two  = linear_w8h_scale2(enc) || linear_w8h_rowf(enc) || iq8r;
     if (two_out) *two_out = two;
-    *w_out = decl_view(b, wn, nullptr, cv, enc.plane[0].dtype, { N, K }, access, shard, grp,
+    *w_out = decl_view(b, wn, stored, cv, enc.plane[0].dtype, { N, K }, access, shard, grp,
                        rp.w, rp.n);
-    *ws_out = asym ? decl_view(b, sn, wn, "scale,zero", RAD_F16, { N, K }, access, shard, grp,
+    *ws_out = asym ? decl_view(b, sn, sw, "scale,zero", RAD_F16, { N, K }, access, shard, grp,
                                rp.w, rp.n)
             : linear_w8h_rowf(enc)
-                ? decl_view(b, sn, wn, "scale,scale.col", RAD_F32, { N, K }, access, shard, grp,
+                ? decl_view(b, sn, sw, "scale,scale.col", RAD_F32, { N, K }, access, shard, grp,
                             rp.w, rp.n)
             : two
-                ? decl_view(b, sn, wn, "scale,scale.1", iq8r ? RAD_U8 : RAD_F8E4M3, { N, K },
+                ? decl_view(b, sn, sw, "scale,scale.1", iq8r ? RAD_U8 : RAD_F8E4M3, { N, K },
                             access, shard, grp, rp.w, rp.n)
-                : decl_view(b, sn, wn, "scale", RAD_BF16, { N, K / wg }, access, shard, grp,
+                : decl_view(b, sn, sw, "scale", RAD_BF16, { N, K / wg }, access, shard, grp,
                             rp.w, rp.n);
     return *w_out && *ws_out ? RAD_OK : RAD_E_INVAL;
 }
@@ -1611,11 +1613,6 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
      * rank's K) must be whole blocks. */
     ggml = known ? ggml_type_of(enc, &ggml_block) : nullptr;
     if (ggml) {
-        if (stored) {
-            fprintf(stderr, "radiance: '%s' views '%s', which only a block-fp8 linear may\n", wn,
-                    stored);
-            return RAD_E_INVAL;
-        }
         if (!a.x) {
             fprintf(stderr, "radiance: '%s' is llama.cpp's %s blocks and its input has no bf16 "
                             "plane in this model\n", wn, ggml);
@@ -1630,7 +1627,10 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         }
         RowParts rp;
         RAD_ARCH_TRY(rp.set(row_parts, 1, 1, base, "rows"));
-        w = decl_w_n(b, wn, ggml_codes_dtype(enc), { N, K }, access, shard, grp, 0, rp.w, rp.n);
+        w = stored ? decl_view(b, wn, stored, nullptr, ggml_codes_dtype(enc), { N, K }, access,
+                               shard, grp, rp.w, rp.n)
+                   : decl_w_n(b, wn, ggml_codes_dtype(enc), { N, K }, access, shard, grp, 0,
+                              rp.w, rp.n);
         if (!w) return RAD_E_INVAL;
         if (span_hi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w, span_lo, span_hi));
         op = rw(b, RAD_OP(b, "gemm_nt_ggml",
@@ -1657,11 +1657,6 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
                       lora_plain_view_src(src);
     bf16 = plain || (g.w_bf16 && !quant) || view;
     if (bf16) {
-        if (stored) {
-            fprintf(stderr, "radiance: '%s' views '%s', which only a block-fp8 linear "
-                            "may\n", wn, stored);
-            return RAD_E_INVAL;
-        }
         if (known && !plain && !view) {
             char en[256];
             rad_enc_format(&enc, en, sizeof en);
@@ -1683,9 +1678,11 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
          * (RadWeightDecl, spec §4.3); the reading kernel's layout hook relayouts the planes to
          * plain bf16, the form the core's LoRA pools and weight_share expect (lora.cpp). */
         w_dtype = view ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
-        w = view ? decl_view(b, wn, nullptr, "codes,scale", RAD_I8, { N, K }, access, shard, grp,
-                             rp.w, rp.n)
-                 : decl_w_n(b, wn, RAD_BF16, { N, K }, access, shard, grp, 0, rp.w, rp.n);
+        w = view   ? decl_view(b, wn, stored, "codes,scale", RAD_I8, { N, K }, access, shard, grp,
+                               rp.w, rp.n)
+          : stored ? decl_view(b, wn, stored, nullptr, RAD_BF16, { N, K }, access, shard, grp,
+                               rp.w, rp.n)
+                   : decl_w_n(b, wn, RAD_BF16, { N, K }, access, shard, grp, 0, rp.w, rp.n);
         if (!w) return RAD_E_INVAL;
         if (span_hi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w, span_lo, span_hi));
         op = rw(b, RAD_OP(b, "gemm_nt",
@@ -1697,12 +1694,12 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
     }
 
     if (known && linear_is_row_i8(enc)) {
-        if (stored || !a.x || N % 16 || K % RAD_SCALE_GROUP) return RAD_E_INVAL;
+        if (!a.x || N % 16 || K % RAD_SCALE_GROUP) return RAD_E_INVAL;
         RowParts parts;
         RAD_ARCH_TRY(parts.set(row_parts, 16, 1, base, "weight rows"));
-        w = decl_view(b, wn, nullptr, "codes", enc.plane[0].dtype, {N, K},
+        w = decl_view(b, wn, stored, "codes", enc.plane[0].dtype, {N, K},
                       access, shard, grp, parts.w, parts.n);
-        ws = decl_view(b, nm.f("%s.scale", base), wn, "scale", RAD_F16,
+        ws = decl_view(b, nm.f("%s.scale", base), sw, "scale", RAD_F16,
                        {N, K / RAD_SCALE_GROUP}, access, shard, grp, parts.w, parts.n);
         if (!w || !ws) return RAD_E_INVAL;
         if (span_hi > 0) {
@@ -1742,11 +1739,6 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
     i8 = known && (linear_is_w8(enc) || rot8);
     i8_rot = i8 && rot8;
     if (i8) {
-        if (stored) {
-            fprintf(stderr, "radiance: '%s' views '%s', which only a block-fp8 linear "
-                            "may\n", wn, stored);
-            return RAD_E_INVAL;
-        }
         if (a.q8_fed && rot8 != a.q8_rot) {
             fprintf(stderr, "radiance: '%s' is a%s int8 weight and its input is fed codes its "
                             "producer wrote %s\n", wn, rot8 ? " rotated" : " plain",
@@ -1787,7 +1779,7 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         bool two = false;
         int64_t w_rb = 0;
         RAD_ARCH_TRY(decl_w8h_views(b, wn, sn, enc, N, K, wg, asym, access, shard, grp, rp,
-                                    &w, &ws, &two, &w_rb));
+                                    &w, &ws, &two, &w_rb, stored));
         ws_dtype = asym ? (uint32_t)RAD_F16
                  : linear_w8h_rowf(enc) ? (uint32_t)RAD_F32
                  : two ? (uint32_t)(iq8r ? RAD_U8 : RAD_F8E4M3)
@@ -1845,11 +1837,6 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
      * whole 128s, the scale group. */
     w4 = known && linear_is_w4(enc);
     if (w4) {
-        if (stored) {
-            fprintf(stderr, "radiance: '%s' views '%s', which only a block-fp8 linear "
-                            "may\n", wn, stored);
-            return RAD_E_INVAL;
-        }
         if (!a.x) {
             fprintf(stderr, "radiance: '%s' is a 4-bit weight, read from its input's bf16 plane, "
                             "and its input has none\n", wn);
@@ -1863,8 +1850,8 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         }
         RowParts rp;
         RAD_ARCH_TRY(rp.set(row_parts, 1, 1, base, "rows"));
-        w  = decl_view(b, wn, nullptr, "codes", RAD_U4, { N, K }, access, shard, grp, rp.w, rp.n);
-        ws = decl_view(b, nm.f("%s.scale", base), wn, "scale,zero", RAD_F16, { N, K }, access,
+        w  = decl_view(b, wn, stored, "codes", RAD_U4, { N, K }, access, shard, grp, rp.w, rp.n);
+        ws = decl_view(b, nm.f("%s.scale", base), sw, "scale,zero", RAD_F16, { N, K }, access,
                        shard, grp, rp.w, rp.n);
         if (!w || !ws) return RAD_E_INVAL;
         if (span_hi > 0) {

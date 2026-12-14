@@ -171,7 +171,8 @@ struct GdnQ {
      * (issue_ar), to overlap it with other work (a pipelined prefill). Only on a block without a
      * trailing add, which would read the delta before the reduction. */
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
-              ArPieces* pieces = nullptr) const;
+              ArPieces* pieces = nullptr,
+              void (*ckpt_post)(void*) = nullptr, void* ckpt_u = nullptr) const;
     /* Whether step() with `own_ar` false runs the whole block a piece at a time over `pieces`
      * (its piece path), asked by a caller that must know before it commits to a schedule. */
     bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
@@ -333,33 +334,59 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         w_norm = decl_w(b, nm.f("blk.%d.attn_norm.weight", l), RAD_F32, {g.n_embd},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     }
-    /* Maps before weights: weight encodings are looked up through the map. */
+    /* Maps before weights: weight encodings are looked up through the map.
+     * When `alias_src` is true (replicated dual declaration with non-empty `wtag`), the stored
+     * container entries already exist under the untagged names, so we skip redundant name maps
+     * and point every weight/linear via `RadWeightDecl::source` (`LinearQ::stored`) to them. */
     const char* tag = wtag ? wtag : "";
+    const bool alias_src = replicated && tag[0] != '\0';
     const auto sh_row = replicated ? RAD_SHARD_NONE : RAD_SHARD_ROW;
     const auto sh_col = replicated ? RAD_SHARD_NONE : RAD_SHARD_COL;
-    RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.ssm_ab%s.weight", l, tag),     { s.in_a, s.in_b }, 0));
-    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_conv1d%s.weight", l, tag), s.conv1d));
-    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_a_log%s", l, tag),         s.a_log));
-    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_dt%s.bias", l, tag),       s.dt_bias));
-    RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_norm%s.weight", l, tag),   s.out_norm));
+    if (!alias_src) {
+        RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.ssm_ab%s.weight", l, tag),     { s.in_a, s.in_b }, 0));
+        RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_conv1d%s.weight", l, tag), s.conv1d));
+        RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_a_log%s", l, tag),         s.a_log));
+        RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_dt%s.bias", l, tag),       s.dt_bias));
+        RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_norm%s.weight", l, tag),   s.out_norm));
+    }
     /* The decay and beta projections, bf16 as in the checkpoint. Row-sharded with their value
      * heads: the two-part split gives rank r rows [r*n_head_v, (r+1)*n_head_v) of each of a and
      * b, which a contiguous slice of the concatenation would not. */
-    w_ab       = decl_w(b, nm.f("blk.%d.ssm_ab%s.weight", l, tag),     RAD_BF16, {ab_dim, g.n_embd},
+    w_ab       = alias_src
+               ? decl_view(b, nm.f("blk.%d.ssm_ab%s.weight", l, tag),
+                           nm.f("blk.%d.ssm_ab.weight", l), nullptr, RAD_BF16,
+                           {ab_dim, g.n_embd}, RAD_ACCESS_PER_TOKEN, sh_row, grp_layer(l))
+               : decl_w(b, nm.f("blk.%d.ssm_ab%s.weight", l, tag), RAD_BF16, {ab_dim, g.n_embd},
                         RAD_ACCESS_PER_TOKEN, sh_row, grp_layer(l), 0,
                         replicated ? std::initializer_list<int64_t>{}
                                    : std::initializer_list<int64_t>{cfg.n_head_v, cfg.n_head_v});
     /* The depthwise convolution shards with its channels, [q|k|v] (three parts). */
-    w_conv     = decl_w(b, nm.f("blk.%d.ssm_conv1d%s.weight", l, tag), RAD_BF16,
+    w_conv     = alias_src
+               ? decl_view(b, nm.f("blk.%d.ssm_conv1d%s.weight", l, tag),
+                           nm.f("blk.%d.ssm_conv1d.weight", l), nullptr, RAD_BF16,
+                           {conv_dim, cfg.conv_width}, RAD_ACCESS_PER_TOKEN, sh_row, grp_layer(l))
+               : decl_w(b, nm.f("blk.%d.ssm_conv1d%s.weight", l, tag), RAD_BF16,
                         {conv_dim, cfg.conv_width},
                         RAD_ACCESS_PER_TOKEN, sh_row, grp_layer(l), 0,
                         replicated ? std::initializer_list<int64_t>{}
                                    : std::initializer_list<int64_t>{cfg.k_dim(), cfg.k_dim(), cfg.v_dim()});
-    w_a_log    = decl_w(b, nm.f("blk.%d.ssm_a_log%s", l, tag),         RAD_F32, {cfg.n_head_v},
+    w_a_log    = alias_src
+               ? decl_view(b, nm.f("blk.%d.ssm_a_log%s", l, tag),
+                           nm.f("blk.%d.ssm_a_log", l), nullptr, RAD_F32, {cfg.n_head_v},
+                           RAD_ACCESS_PER_TOKEN, sh_row, grp_layer(l))
+               : decl_w(b, nm.f("blk.%d.ssm_a_log%s", l, tag), RAD_F32, {cfg.n_head_v},
                         RAD_ACCESS_PER_TOKEN, sh_row, grp_layer(l));
-    w_dt_bias  = decl_w(b, nm.f("blk.%d.ssm_dt%s.bias", l, tag),       RAD_F32, {cfg.n_head_v},
+    w_dt_bias  = alias_src
+               ? decl_view(b, nm.f("blk.%d.ssm_dt%s.bias", l, tag),
+                           nm.f("blk.%d.ssm_dt.bias", l), nullptr, RAD_F32, {cfg.n_head_v},
+                           RAD_ACCESS_PER_TOKEN, sh_row, grp_layer(l))
+               : decl_w(b, nm.f("blk.%d.ssm_dt%s.bias", l, tag), RAD_F32, {cfg.n_head_v},
                         RAD_ACCESS_PER_TOKEN, sh_row, grp_layer(l));
-    w_out_norm = decl_w(b, nm.f("blk.%d.ssm_norm%s.weight", l, tag),   RAD_F32, {cfg.head_v},
+    w_out_norm = alias_src
+               ? decl_view(b, nm.f("blk.%d.ssm_norm%s.weight", l, tag),
+                           nm.f("blk.%d.ssm_norm.weight", l), nullptr, RAD_F32, {cfg.head_v},
+                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l))
+               : decl_w(b, nm.f("blk.%d.ssm_norm%s.weight", l, tag), RAD_F32, {cfg.head_v},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
 
     /* Norm and quantise in one op (rad_linear.h: NormQuant); the qkv|z and a|b projections read
@@ -374,6 +401,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
      *
      * The four row parts are required so rank r owns its slice of each of q, k, v and z; one
      * contiguous cut would give rank 0 all of q and k. */
+    if (alias_src) in.stored = nm.f("blk.%d.ssm_inz.weight", l);
     RAD_ARCH_TRY(in.declare(b, nm, g, nm.f("blk.%d.ssm_inz%s", l, tag), conv_dim + v_dim, g.n_embd,
                             sh_row, grp_layer(l), { s.in_qkv, s.in_z }, w.h, w.in.x, 0,
                             replicated ? std::initializer_list<int64_t>{}
@@ -530,6 +558,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     /* qwen4exp_lora: linear_attn.out_proj is a LoRA module kind. The plain bf16 view is
      * taken only when a runtime adapter targets this source (see the gated attn block). */
     out.plain_bf16_view = s.out && rad_lora_source_targeted(b, s.out);
+    if (alias_src) out.stored = nm.f("blk.%d.ssm_out.weight", l);
     RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.ssm_out%s", l, tag), g.n_embd, v_dim,
                              sh_col, grp_layer(l), { s.out }, w.o, w.h.x, 0, {},
                              (!replicated && cfg.uneven()) ? cfg.v_first * cfg.head_v : 0,
@@ -552,7 +581,8 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 }
 
 inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
-                         ArPieces* pieces) const {
+                         ArPieces* pieces,
+                         void (*ckpt_post)(void*), void* ckpt_u) const {
     const RadKVGroupBatch* st = kv_batch(batch, kv_state);
     const RadKVGroupBatch* cv = kv_batch(batch, kv_conv);
     const int32_t* st_idx = st ? st->state_index : nullptr;
@@ -823,6 +853,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             if (p == 0) {
                 rad_ckpt_snap(c, kv_state, layer);
                 rad_ckpt_snap(c, kv_conv, layer);
+                if (ckpt_post) ckpt_post(ckpt_u);
             }
         }
     }

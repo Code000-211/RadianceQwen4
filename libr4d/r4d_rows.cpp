@@ -1453,6 +1453,13 @@ static const RadConstraint cHcReadE4m3[] = {
     C_DIV("lowrank", 64), C_LE("lowrank", 512), C_LE("group", 128), C_LE("inject", 1),
     C_IN("dtype", "bf16"), C_IN("mix", "e4m3"),
 };
+static const RadConstraint cGdnStateXfer[] = {
+    C_GE("mode", 0), C_LE("mode", 2), C_GE("kind", 0), C_LE("kind", 1), C_GE("world", 1),
+};
+static const RadConstraint cAttnCpMerge[] = {
+    C_GE("M", 1), C_GE("heads", 1), C_GE("head_dim", 1), C_IN("dtype", "bf16,f16,f32"),
+};
+
 static const RadConstraint cHcPlain[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
@@ -4304,13 +4311,13 @@ ROW_DEV_NOTUNE("gdn_state_xfer_hip", "gdn_state_xfer", "gdn",
     "pack/unpack/slice copy between replicated and TP-sharded GDN state/conv caches",
     "any S, any head count, F32/F16/BF16",
     "exact byte copy",
-    R4D_PRIO_ONLY, nullptr, r4d_rad_gdn_state_xfer),
+    R4D_PRIO_ONLY, cGdnStateXfer, r4d_rad_gdn_state_xfer),
 
 ROW_DEV_NOTUNE("attn_cp_merge_hip", "attn_cp_merge", "attn",
     "2-rank context-parallel FlashDecoding online-softmax merge over (O, LSE)",
     "any M, heads, head_dim, BF16/F16/F32",
     "f32 online softmax merge",
-    R4D_PRIO_ONLY, nullptr, r4d_rad_attn_cp_merge),
+    R4D_PRIO_ONLY, cAttnCpMerge, r4d_rad_attn_cp_merge),
 
 
 /* ---------------------------------------------------------------- the gated residual --------
