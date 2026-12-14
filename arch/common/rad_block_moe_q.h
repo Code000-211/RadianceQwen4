@@ -1442,6 +1442,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * depend on it. The sigmoid router selects in its own op and takes no fused pair. */
     topk_scatter_rows = (int64_t)c.rows * c.top_k <= kMoeSortRows ? c.rows
                                                                    : kMoeSortRows / c.top_k;
+    if (topk_scatter_rows > kMoeRouterFusedRows) topk_scatter_rows = kMoeRouterFusedRows;
     if (c.sigmoid_router || c.ext_router || scatter_inv) topk_scatter_rows = 0;
     /* Asked for only where a loaded library declares it: a CPU-only engine would refuse the
      * declare, and the two separate ops serve without it. */
