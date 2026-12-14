@@ -700,7 +700,8 @@ static int embed_lookup_q_emit(const int32_t* tok, const void* wte, bool q, cons
                       gen_aligned(wte, q ? 4 : 8);
     const uint64_t threads = (uint64_t)M * (uint64_t)(quad ? n_embd / 4 : n_embd);
     const dim3 grid((uint32_t)((threads + kThreads - 1) / kThreads));
-    auto* kern = chain
+    const bool use_chain = chain && grid.x <= 64;
+    auto* kern = use_chain
         ? (quad ? (q ? embed_lookup_q_kernel<4, true, r4dchain> : embed_lookup_q_kernel<4, false, r4dchain>)
                 : (q ? embed_lookup_q_kernel<1, true, r4dchain> : embed_lookup_q_kernel<1, false, r4dchain>))
         : (quad ? (q ? embed_lookup_q_kernel<4, true, GenUnchained> : embed_lookup_q_kernel<4, false, GenUnchained>)
@@ -1073,7 +1074,7 @@ extern "C" int gen_rad_embed_lookup_q(const RadArgs* a, RadStream stream) {
     const bool sc_row = sc && n_vocab > 1 && gen_numel(sc) == n_vocab;
     if (sc && gen_numel(sc) > 1 && !sc_row) return GEN_NO(RAD_E_SHAPE);
     if (sc_row && !gen_contig(sc)) return GEN_NO(RAD_E_STRIDE);
-    const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool ch = gen_geti_or(a, "chain", 0) != 0;
     return embed_lookup_q_emit((const int32_t*)gen_addr(tok), (const void*)gen_addr(wte), q,
                                sc ? (const void*)gen_addr(sc) : nullptr,
                                sc && sc->dtype == RAD_F32, sc_row, (uint16_t*)gen_addr(x), M,

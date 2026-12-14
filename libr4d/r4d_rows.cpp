@@ -35,6 +35,7 @@
 extern "C" {
 int r4d_rad_ar_mhc_wide_init(const RadParam*, int, int rank, int world, void** out);
 int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, void** out);
+int r4d_rad_ar_gather_hc_write_1rank(const RadArgs*, RadStream);
 }
 
 #include <cstdlib>
@@ -1987,6 +1988,11 @@ static const RadConstraint cArHcWrite4[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
     C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
+};
+/* Single-rank fused moe_gather + hc_write, exact wire only (no collective instance). */
+static const RadConstraint cArGatherHcWrite1[] = {
+    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 1), C_EQ("wire", 0), C_GE("top_k", 1), C_LE("top_k", 64),
 };
 /* ar_hc_write's bounds and the gather's: top_k up to the 64 slots a row's table holds in LDS. */
 static const RadConstraint cArGatherHcWrite[] = {
@@ -5169,6 +5175,12 @@ ROW_DEV("ar_hc_write_4rank", "ar_hc_write", "norm",
     "bf16 throughout; the sum in fp32 in ascending rank order and rounded to bf16 exactly as the four-rank exact all-reduce stores it, and the write in hc_write's arithmetic over that bf16 value -- byte-identical to the pair it replaces",
     R4D_PRIO_ONLY, cArHcWrite4, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_hc_write_4rank, nullptr, nullptr, nullptr, r4d_shape_ar_hc_write),
 
+ROW_DEV_NOTUNE("ar_gather_hc_write_1rank", "ar_gather_hc_write", "norm",
+    "moe_gather folded directly into hc_write on a single rank: each block sums its words' tokens back from the routed experts' rows, stores y, and updates h[s] += inj[s] * y in registers",
+    "1 rank; exact wire (wire 0); n a multiple of 8, y unpitched and y_expert's pitch a multiple of 8; top_k <= 64; the stream pitch a multiple of 8; hc 2..8",
+    "bf16 throughout; the gather's sums and narrows are moe_gather's (round-to-nearest-even, the shared arm's product rounded before the add), and the write is hc_write's arithmetic over that bf16 value -- byte-identical to moe_gather followed by hc_write",
+    R4D_PRIO_ONLY, cArGatherHcWrite1, r4d_rad_ar_gather_hc_write_1rank, r4d_rad_ar_gather_hc_write_scratch, nullptr, nullptr, r4d_shape_ar_gather_hc_write, nullptr, r4d_fuse_ar_gather_hc_write),
+
 ROW_DEV("ar_gather_hc_write", "ar_gather_hc_write", "norm",
     "moe_gather folded in front of ar_hc_write: each block sums its words' tokens back from the routed experts' rows, keeps the result as its message, and then reduces and writes exactly as ar_hc_write does",
     "exactly 2 ranks; n a multiple of 8, y unpitched and y_expert's pitch a multiple of 8, because both move as 16B words; top_k <= 64; the stream pitch a multiple of 8; hc 2..8; either wire, chosen by `wire` -- the rotated 6-bit payload additionally needs M*n to be a multiple of 64 and builds its slot table in LDS, widening the grid until a block's table fits",
@@ -5988,7 +6000,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gdn_conv_recurrent_update_had_tree_k128_v128_bf16",
         /* ...and the connection's write folded into the two-rank all-reduce, alone and behind
          * the routed gather (the exact wire's kernels; the rotated wire's stay plain) */
-        "ar_hc_write", "ar_gather_hc_write",
+        "ar_hc_write", "ar_gather_hc_write", "ar_gather_hc_write_1rank",
         /* ...and the four-rank exact pair (r4d_ar_oneshot_Nrank_exact.hip), at up to 32 rows: their
          * one-shot and register forms chain; the gather's inverse-table form stays plain */
         "ar_hc_write_4rank", "ar_gather_hc_write_4rank",

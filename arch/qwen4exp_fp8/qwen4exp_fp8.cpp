@@ -2163,7 +2163,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
     auto wflush = [&] { if (pend) { pend->write(c, T, 0, T); pend = nullptr; } };
     auto wdefer = [&](const HyperConn& hcn) {
         wflush();
-        if (wfuse && !hcn.takes_ar(T)) pend = &hcn;
+        if (wfuse && !hcn.takes_ar(T) && !hcn.takes_gather(T)) pend = &hcn;
         else hcn.write(c, T, 0, T);
     };
     auto rd = [&](const HyperConn& hcn) {
