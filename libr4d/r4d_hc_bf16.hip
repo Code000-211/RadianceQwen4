@@ -403,6 +403,22 @@ __device__ __forceinline__ void hc_enter_body(HC_ENTER_PARAMS) {
     if (r >= rows) return;
     const unsigned short* xp = x + r * xrow;
     unsigned short*       hp = h + r * hrow;
+    if ((n & 7) == 0 && (xrow & 7) == 0 && (hrow & 7) == 0
+        && (((uintptr_t)x & 15u) == 0u) && (((uintptr_t)h & 15u) == 0u)) {
+        for (long i8 = ((long)blockIdx.y * kThreads + threadIdx.x) * 8;
+             i8 < n; i8 += (long)gridDim.y * kThreads * 8) {
+            const uint4 v = *(const uint4*)(xp + i8);
+            if (hc == 4) {
+                *(uint4*)(hp + i8)         = v;
+                *(uint4*)(hp + n + i8)     = v;
+                *(uint4*)(hp + 2 * n + i8) = v;
+                *(uint4*)(hp + 3 * n + i8) = v;
+            } else {
+                for (int c = 0; c < hc; ++c) *(uint4*)(hp + (long)c * n + i8) = v;
+            }
+        }
+        return;
+    }
     for (long i = (long)blockIdx.y * kThreads + threadIdx.x; i < n; i += (long)gridDim.y * kThreads) {
         const unsigned short v = xp[i];
         for (int c = 0; c < hc; ++c) hp[(long)c * n + i] = v;
@@ -414,7 +430,7 @@ __device__ __forceinline__ void hc_enter_body(HC_ENTER_PARAMS) {
 template <class CH>
 __global__ __launch_bounds__(kThreads)
 void hc_enter_kernel(HC_ENTER_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     hc_enter_body(x, h, rows, n, hc, xrow, hrow);
     if (CH::on) r4d_chain_done();
 }
@@ -430,13 +446,60 @@ void hc_enter_kernel(HC_ENTER_PARAMS) {
 __device__ __forceinline__ void hc_write_body(HC_WRITE_PARAMS) {
     const long r = blockIdx.x;
     if (r >= rows) return;
+    const unsigned short* yp = y + r * yrow;
+    unsigned short*       hp = h + r * hrow;
+    if (hc == 4 && (n & 7) == 0 && (yrow & 7) == 0 && (hrow & 7) == 0
+        && (((uintptr_t)y & 15u) == 0u) && (((uintptr_t)h & 15u) == 0u)) {
+        const unsigned short* ir = inj + r * irow;
+        const float g0 = bf2f(ir[0]), g1 = bf2f(ir[1]), g2 = bf2f(ir[2]), g3 = bf2f(ir[3]);
+        for (long i8 = ((long)blockIdx.y * kThreads + threadIdx.x) * 8;
+             i8 < n; i8 += (long)gridDim.y * kThreads * 8) {
+            const uint4 yv  = *(const uint4*)(yp + i8);
+            const uint4 hv0 = *(const uint4*)(hp + i8);
+            const uint4 hv1 = *(const uint4*)(hp + n + i8);
+            const uint4 hv2 = *(const uint4*)(hp + 2 * n + i8);
+            const uint4 hv3 = *(const uint4*)(hp + 3 * n + i8);
+            float vf[8], h0[8], h1[8], h2[8], h3[8];
+            bf8_f(yv, vf);
+            bf8_f(hv0, h0); bf8_f(hv1, h1); bf8_f(hv2, h2); bf8_f(hv3, h3);
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                h0[q] = h0[q] + g0 * vf[q];
+                h1[q] = h1[q] + g1 * vf[q];
+                h2[q] = h2[q] + g2 * vf[q];
+                h3[q] = h3[q] + g3 * vf[q];
+            }
+            *(uint4*)(hp + i8)         = f2bf8(h0);
+            *(uint4*)(hp + n + i8)     = f2bf8(h1);
+            *(uint4*)(hp + 2 * n + i8) = f2bf8(h2);
+            *(uint4*)(hp + 3 * n + i8) = f2bf8(h3);
+        }
+        return;
+    }
     /* Gains go through LDS, not a register array: with a runtime `hc`, `g[c]` would be a dynamic
      * private index, which the compiler spills to scratch. */
     __shared__ float s_g[kHcMax];
     if ((int)threadIdx.x < hc) s_g[threadIdx.x] = bf2f(inj[r * irow + threadIdx.x]);
     __syncthreads();
-    const unsigned short* yp = y + r * yrow;
-    unsigned short*       hp = h + r * hrow;
+    if ((n & 7) == 0 && (yrow & 7) == 0 && (hrow & 7) == 0
+        && (((uintptr_t)y & 15u) == 0u) && (((uintptr_t)h & 15u) == 0u)) {
+        for (long i8 = ((long)blockIdx.y * kThreads + threadIdx.x) * 8;
+             i8 < n; i8 += (long)gridDim.y * kThreads * 8) {
+            const uint4 yv = *(const uint4*)(yp + i8);
+            float vf[8];
+            bf8_f(yv, vf);
+            for (int c = 0; c < hc; ++c) {
+                uint4* p4 = (uint4*)(hp + (long)c * n + i8);
+                float hf[8];
+                bf8_f(*p4, hf);
+                const float gc = s_g[c];
+#pragma unroll
+                for (int q = 0; q < 8; ++q) hf[q] = hf[q] + gc * vf[q];
+                *p4 = f2bf8(hf);
+            }
+        }
+        return;
+    }
     for (long i = (long)blockIdx.y * kThreads + threadIdx.x; i < n; i += (long)gridDim.y * kThreads) {
         const float v = bf2f(yp[i]);
         for (int c = 0; c < hc; ++c) {
@@ -6524,15 +6587,17 @@ extern "C" int r4d_rad_hc_enter(const RadArgs* a, RadStream s) {
     const long long xrow = r4d_rows_pitch(x, n, &xrows);
     if (xrow < 0 || xrows < rows) return R4D_NO(RAD_E_STRIDE);
 
-    const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
+    const bool vec8_e = (n & 7) == 0 && (xrow & 7) == 0 && (hrow & 7) == 0
+                        && (((uintptr_t)x->data & 15u) == 0u) && (((uintptr_t)h->data & 15u) == 0u);
+    const unsigned blocks = (unsigned)(((vec8_e ? n / 8 : n) + kThreads - 1) / kThreads);
 #define R4D_HCE(CH_)                                                                             \
-    hipLaunchKernelGGL(hc_enter_kernel<CH_>, dim3((unsigned)rows, blocks), dim3(kThreads), 0,    \
-                       (hipStream_t)s, (const unsigned short*)x->data, (unsigned short*)h->data, \
-                       (long)rows, (long)n, (int)hc, (long)xrow, (long)hrow)
-    if (r4d_geti_or(a, "chain", 0) != 0 && rows <= 64) R4D_HCE(r4dchain);
-    else                                              R4D_HCE(R4dUnchained);
+    R4D_EMIT(s, hc_enter_kernel<CH_>, dim3((unsigned)rows, blocks), dim3(kThreads), 0,           \
+             (const unsigned short*)x->data, (unsigned short*)h->data,                           \
+             (long)rows, (long)n, (int)hc, (long)xrow, (long)hrow)
+    const int rc_e = (r4d_geti_or(a, "chain", 0) != 0 && rows <= 64) ? R4D_HCE(r4dchain)
+                                                                     : R4D_HCE(R4dUnchained);
 #undef R4D_HCE
-    return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+    return rc_e;
 }
 
 extern "C" int r4d_rad_hc_write(const RadArgs* a, RadStream stream) {
@@ -6549,9 +6614,11 @@ extern "C" int r4d_rad_hc_write(const RadArgs* a, RadStream stream) {
     const long long irow = r4d_rows_pitch(inj, hc, &irows);
     if (yrow < 0 || irow < 0 || yrows < rows || irows < rows) return R4D_NO(RAD_E_STRIDE);
 
-    const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
+    const bool vec8_w = (n & 7) == 0 && (yrow & 7) == 0 && (hrow & 7) == 0
+                        && (((uintptr_t)y->data & 15u) == 0u) && (((uintptr_t)h->data & 15u) == 0u);
+    const unsigned blocks_w = (unsigned)(((vec8_w ? n / 8 : n) + kThreads - 1) / kThreads);
 #define R4D_HCW(CH_)                                                                             \
-    R4D_EMIT(stream, hc_write_kernel<CH_>, dim3((unsigned)rows, blocks), dim3(kThreads), 0,      \
+    R4D_EMIT(stream, hc_write_kernel<CH_>, dim3((unsigned)rows, blocks_w), dim3(kThreads), 0,    \
              (const unsigned short*)y->data, (const unsigned short*)inj->data,                   \
              (unsigned short*)h->data, (long)rows, (long)n, (int)hc, (long)yrow, (long)irow,     \
              (long)hrow)
@@ -7199,7 +7266,9 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
              && ((rows + rg_ - 1) / rg_) * (n / kUpTB) <= (long long)kMaxMixCtr
              && (!q || hc_mix_ctr(s) != nullptr) && ubytes >= rows * HN * 2;
         if (!aw) {
-            const unsigned wb = (unsigned)((n + kThreads - 1) / kThreads);
+            const bool vec8_wr = (n & 7) == 0 && (xrow & 7) == 0 && (hrow & 7) == 0
+                                 && (((uintptr_t)x->data & 15u) == 0u) && (((uintptr_t)h->data & 15u) == 0u);
+            const unsigned wb = (unsigned)(((vec8_wr ? n / 8 : n) + kThreads - 1) / kThreads);
 #define R4D_HCW_F(CH_)                                                                           \
             R4D_EMIT(s, hc_write_kernel<CH_>, dim3((unsigned)rows, wb), dim3(kThreads), 0,       \
                      (const unsigned short*)x->data, (const unsigned short*)injp->data,          \

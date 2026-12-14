@@ -73,8 +73,15 @@ using r4d_moesort::kScatWaves;
 using r4d_moesort::scatter_small_kernel;
 using r4d_moegather::kGatherSlots;
 using r4d_moegather::kGatherSelfT;
+using r4d_moegather::kGatherCols;
 using r4d_moegather::gather_kernel;
+using r4d_moegather::gather_kernel8;
+using r4d_moegather::gather_kernel10;
+using r4d_moegather::gather_kernel16;
 using r4d_moegather::r4dchain_moe_gather;
+using r4d_moegather::r4dchain_moe_gather8;
+using r4d_moegather::r4dchain_moe_gather10;
+using r4d_moegather::r4dchain_moe_gather16;
 constexpr uint32_t kBlock = 128;          // the fp8 scale block, along K and along N
 /* Run-map entry that owns no expert: rows above `off[n_expert]` are dropped slots whose output must
  * be zeroed. Declared here because the GEMM reads it; the map is built further down. */
@@ -3516,7 +3523,14 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
         return rc_gw;
     }
 
-    const unsigned gy = (unsigned)((n + 255) / 256);
+    const bool vec_ok  = gpin != 1 && n % (long long)kGatherCols == 0 && al16(ye->data, ye_ld) &&
+                         al16(Y->data, y_ld) && (!sh || al16(sh->data, sh_ld));
+    const bool form16  = vec_ok && top_k == 16;
+    const bool form10  = vec_ok && top_k == 10;
+    const bool form_k8 = vec_ok && top_k == 8;
+    const bool form_v  = form16 || form10 || form_k8;
+    const unsigned gy  = form_v ? (unsigned)((n + 256 * kGatherCols - 1) / (256 * kGatherCols))
+                                : (unsigned)((n + 255) / 256);
     /* The chained form where the row resolved with `chain` and this launch is the op's only one
      * (no prepass before it: a decode step). */
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && (self || given) && M <= 64;
@@ -3531,11 +3545,29 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
              sh ? (const uint16_t*)sg->data : nullptr,                                           \
              (uint32_t)sh_ld, (uint32_t)sg_ld, sig)
     if (ew->dtype == RAD_F32) {
-        if (chain) rc_g = R4D_MG(r4dchain_moe_gather<256, true>);
-        else       rc_g = R4D_MG(gather_kernel<256, true>);
+        if (chain) {
+            if (form16)       rc_g = R4D_MG(r4dchain_moe_gather16<256, true>);
+            else if (form10)  rc_g = R4D_MG(r4dchain_moe_gather10<256, true>);
+            else if (form_k8) rc_g = R4D_MG(r4dchain_moe_gather8<256, true>);
+            else              rc_g = R4D_MG(r4dchain_moe_gather<256, true>);
+        } else {
+            if (form16)       rc_g = R4D_MG(gather_kernel16<256, true>);
+            else if (form10)  rc_g = R4D_MG(gather_kernel10<256, true>);
+            else if (form_k8) rc_g = R4D_MG(gather_kernel8<256, true>);
+            else              rc_g = R4D_MG(gather_kernel<256, true>);
+        }
     } else {
-        if (chain) rc_g = R4D_MG(r4dchain_moe_gather<256>);
-        else       rc_g = R4D_MG(gather_kernel<256>);
+        if (chain) {
+            if (form16)       rc_g = R4D_MG(r4dchain_moe_gather16<256>);
+            else if (form10)  rc_g = R4D_MG(r4dchain_moe_gather10<256>);
+            else if (form_k8) rc_g = R4D_MG(r4dchain_moe_gather8<256>);
+            else              rc_g = R4D_MG(r4dchain_moe_gather<256>);
+        } else {
+            if (form16)       rc_g = R4D_MG(gather_kernel16<256>);
+            else if (form10)  rc_g = R4D_MG(gather_kernel10<256>);
+            else if (form_k8) rc_g = R4D_MG(gather_kernel8<256>);
+            else              rc_g = R4D_MG(gather_kernel<256>);
+        }
     }
 #undef R4D_MG
     return rc_g;
