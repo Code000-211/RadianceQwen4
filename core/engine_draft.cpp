@@ -725,7 +725,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
         for (int i = 0; i < n; ++i) {
-            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], couple_draw_stage_[(size_t)i].mode != 1);
+            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], (couple_draw_stage_[(size_t)i].mode & 0xFFu) != 1u);
             depth_of_[(size_t)i] = 0;
         }
         /* --draft-depth-load: the next verify's rows beside the drafting sequences' (the plan's
@@ -904,7 +904,7 @@ int Engine::finish_serial_drafter(const StepOut& so) {
                 e.suffix || e.card < 0 || (size_t)e.card >= couple_by_card_.size())
                 continue;
             const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
-            if (d.seq != e.seq || d.mode != 1) continue;
+            if (d.seq != e.seq || (d.mode & 0xFFu) != 1u) continue;
             /* --draft-depth-load: the chain this verify settled, with the confidences its
              * decisions read, for the online calibration. */
             if (depth_online_on_ && (size_t)e.card < depth_pend_.size()) {
@@ -1231,7 +1231,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
         bool any_coupled = false;
         for (int i = 0; i < n; ++i) {
-            if (couple_draw_stage_[(size_t)i].mode == 1) {
+            if ((couple_draw_stage_[(size_t)i].mode & 0xFFu) == 1u) {
                 any_coupled = true;
                 break;
             }

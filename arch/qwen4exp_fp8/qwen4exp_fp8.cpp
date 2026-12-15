@@ -1130,10 +1130,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.world == 1 && !m.moecfg.calib) {
         m.b_einv = decl_b(b, nm.f("moe_inv"), RAD_I32, {ER});
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_einv));
-        if (m.moecfg.expert_iqr) {
-            m.b_emap = decl_b(b, nm.f("moe_emap"), RAD_U32, {1 + 2 * (m.moecfg.n_expert + 64)});
-            RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_emap));
-        }
+    }
+    if (!m.moecfg.calib && m.moecfg.expert_iqr &&
+        m.moecfg.n_expert == m.moecfg.n_expert_all && m.moecfg.expert_base == 0) {
+        m.b_emap = decl_b(b, nm.f("moe_emap"), RAD_U32, {1 + 2 * (m.moecfg.n_expert + 64)});
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_emap));
     }
     m.b_egu     = decl_b(b, nm.f("moe_egu"),    g.act_dtype, {ER, 2 * m.moecfg.n_ff_exp});
     m.a_eff.x   = decl_b(b, nm.f("moe_eff"),    g.act_dtype, {ER, m.moecfg.n_ff_exp});

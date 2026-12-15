@@ -34,11 +34,19 @@ inline int mtp_couple_plan_stage(const StepPlan& plan, int n_card, const Row* ro
                " card slot(s), the step can use " + std::to_string(n_card);
         return RAD_E_STATE;
     }
+    static const bool follow_req_temp = [] {
+        const char* e = std::getenv("RADIANCE_DFLASH_Q_TEMP");
+        return !(e && e[0]);
+    }();
     for (int c = 0; c < n_card; ++c) (*by_card)[(size_t)c] = RadMtpCoupleDraw{};
     for (const StepEntry& e : plan.e)
         if (e.req && e.card >= 0 && e.card < n_card)
-            (*by_card)[(size_t)e.card] = { e.req->sp.seed, (uint64_t)e.req->output.size(), e.seq,
-                                           e.card, e.req->sp.greedy() ? 0u : 1u };
+            (*by_card)[(size_t)e.card] = {
+                e.req->sp.seed, (uint64_t)e.req->output.size(), e.seq, e.card,
+                follow_req_temp
+                    ? rad_mtp_couple_pack_mode(!e.req->sp.greedy(), e.req->sp.temp)
+                    : (e.req->sp.greedy() ? 0u : 1u)
+            };
     for (int i = 0; i < n; ++i) {
         const Row& row = rows[i];
         if (row.card < 0 || row.card >= n_card || (*by_card)[(size_t)row.card].seq != row.seq) {

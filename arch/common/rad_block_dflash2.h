@@ -1773,6 +1773,10 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
             return RAD_E_UNSUPPORTED;
         }
         dc.q_temp = 0.6;
+        if (const char* qt = std::getenv("RADIANCE_DFLASH_Q_TEMP")) {
+            const double v = std::atof(qt);
+            if (v > 0.0) dc.q_temp = v;
+        }
         dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
                                  {dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
         dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
