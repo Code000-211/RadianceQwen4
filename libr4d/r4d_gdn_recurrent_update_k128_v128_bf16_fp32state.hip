@@ -1422,7 +1422,7 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
   const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
   if (oq_i8 == 2 && anc && !w_f32 && !sdt && N * H <= 32) {
     const int env_vs = ru_vs_env();
-    const int vs = env_vs ? env_vs : (N * H <= 16 ? 2 : 1);
+    const int vs = env_vs ? env_vs : (N * H <= 8 ? 2 : 1);
     if (vs > 1) {
       const dim3 vgrid((unsigned)(N * H * vs)), vblk((unsigned)(RU_V / vs * 2));
 #define RC_VS_CH(VSC, NTC, CH_)                                                                \
