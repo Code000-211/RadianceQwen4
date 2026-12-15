@@ -1127,7 +1127,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                          {g.n_layer + 1, m.moecfg.n_expert_all}, RAD_BUF_PERSIST);
     RAD_ARCH_TRY(rad_route_table(b, m.b_ecnt));
     m.b_sorted  = decl_b(b, nm.f("moe_sorted"), RAD_I32,     {ER});
-    if (g.world == 1 && !m.moecfg.calib) {
+    if (g.world <= 2 && !m.moecfg.calib &&
+        m.moecfg.n_expert == m.moecfg.n_expert_all && m.moecfg.expert_base == 0) {
         m.b_einv = decl_b(b, nm.f("moe_inv"), RAD_I32, {ER});
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_einv));
     }

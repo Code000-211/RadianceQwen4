@@ -2783,6 +2783,7 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) 
 #endif
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
 
+    const bool precomp_inv = RAD_AR_FN(geti_or)(a, "inv", 0) != 0;
     const long gate = link_gate(a), early = in->host ? 0L : gate;
     const int rc = RAD_AR_FN(ar_gather_hc_write)(
         in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
@@ -2795,7 +2796,7 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) 
 #else
         (long)sg_ld, (long)top_k, (long)sig, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
 #endif
-        cfgv.drain, cfgv.acq, has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
+        cfgv.drain, cfgv.acq, precomp_inv ? -1L : (has_inv ? (long)(uintptr_t)a->scratch : 0L), early,
 #if RAD_AR_EXTENDED
         early ? in->gate_ctr : 0L, in->my_stage, (long)RAD_AR_FN(geti_or)(a, "chain", 0), coded);
 #else
@@ -2861,7 +2862,7 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write_4rank)(const RadArgs* a, RadStre
 /* Inverse slot table for the exact wire's prefill form: one int per (token, slot) at the band's M.
  * The rotated wire keeps its table in LDS. */
 extern "C" int64_t RAD_AR_FN(rad_ar_gather_hc_write_scratch)(const RadArgs* a) {
-    if (RAD_AR_FN(geti_or)(a, "wire", 0) == 6) return 0;
+    if (RAD_AR_FN(geti_or)(a, "wire", 0) == 6 || RAD_AR_FN(geti_or)(a, "inv", 0) != 0) return 0;
     const long long M = RAD_AR_FN(geti_or)(a, "M", 0), k = RAD_AR_FN(geti_or)(a, "top_k", 0);
     return M > 0 && k > 0 ? M * k * (int64_t)sizeof(int) : 0;
 }
