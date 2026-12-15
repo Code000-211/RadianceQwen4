@@ -21,10 +21,14 @@ struct Protect {
 };
 
 __device__ __forceinline__ int32_t sort_place(int32_t e, uint32_t n_local, const Protect& p) {
+    if (p.n == 0) return e;
     int32_t below = 0;
-    for (uint32_t j = 0; j < p.n; ++j) {
-        if ((int32_t)p.e[j] == e) return (int32_t)(n_local - p.n + j);
-        below += (int32_t)p.e[j] < e;
+#pragma unroll
+    for (uint32_t j = 0; j < kMaxProtect; ++j) {
+        if (j < p.n) {
+            if ((int32_t)p.e[j] == e) return (int32_t)(n_local - p.n + j);
+            below += (int32_t)p.e[j] < e;
+        }
     }
     return e - below;
 }
@@ -105,14 +109,14 @@ __device__ __forceinline__ void scatter_small_place(
     for (uint32_t i = tid; i < T; i += blockDim.x) {
         const int32_t e = sl.e[i];
         if (e < 0) {
-            if constexpr (INV) inv[i] = -1;
+            if constexpr (INV) { if (inv) inv[i] = -1; }
             continue;
         }
         const int32_t o = sl.off[e], n = sl.cnt[e];
         int32_t rank = 0;
         for (int32_t k = 0; k < n; ++k) rank += sl.run[o + k] < (int32_t)i;
         sorted[o + rank] = (int32_t)i;
-        if constexpr (INV) inv[i] = o + rank;
+        if constexpr (INV) { if (inv) inv[i] = o + rank; }
     }
 }
 
@@ -573,7 +577,7 @@ __global__ __launch_bounds__(NW * kWave) void router_topk_scatter_kernel(
     const uint16_t* __restrict__ lg, int32_t* __restrict__ ids, uint16_t* __restrict__ w,
     int32_t* __restrict__ sorted, int32_t* __restrict__ off, int32_t* __restrict__ cnt,
     uint32_t M, uint32_t n_expert, uint32_t n_local, uint32_t top_k, uint32_t lg_ld, int norm,
-    int32_t base, Protect prot) {
+    int32_t base, Protect prot, int32_t* __restrict__ inv) {
     __shared__ ScatterLds<NW> sl;
     const uint32_t wave = threadIdx.x / kWave, lane = threadIdx.x % kWave;
     for (uint32_t e = threadIdx.x; e < n_local; e += blockDim.x) sl.cnt[e] = 0;
@@ -581,7 +585,7 @@ __global__ __launch_bounds__(NW * kWave) void router_topk_scatter_kernel(
     for (uint32_t m = wave; m < M; m += NW)
         router_topk_row<MAXOWN>(lg, ids, w, m, n_expert, top_k, lg_ld, norm, lane, snk);
     __syncthreads();
-    scatter_small_place(sorted, off, cnt, M * top_k, n_local, sl);
+    scatter_small_place<NW, true>(sorted, off, cnt, M * top_k, n_local, sl, inv);
 }
 
 constexpr uint32_t scatter_waves(uint32_t M) { return M <= 8 ? 8u : M <= 16 ? 16u : 32u; }
@@ -908,6 +912,10 @@ extern "C" int gen_rad_router_topk_scatter(const RadArgs* a, RadStream s) {
     if (gen_numel(ids) < T || gen_numel(w) < T) return GEN_NO(RAD_E_SHAPE);
     if (gen_numel(sorted) < T) return GEN_NO(RAD_E_SHAPE);
     if (gen_numel(off) < n_local + 1 || gen_numel(cnt) < n_local) return GEN_NO(RAD_E_SHAPE);
+    const RadTensor* inv = gen_opt(a, 6);
+    if (inv && !inv->data) inv = nullptr;
+    if (inv && (inv->dtype != RAD_I32 || !gen_contig(inv) || gen_numel(inv) < T))
+        return GEN_NO(RAD_E_SHAPE);
 
     const uint32_t nw = scatter_waves((uint32_t)M);
 #define GEN_RTS_L(OWN, NWV)                                                                     \
@@ -915,7 +923,7 @@ extern "C" int gen_rad_router_topk_scatter(const RadArgs* a, RadStream s) {
              (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,                \
              (int32_t*)sorted->data, (int32_t*)off->data, (int32_t*)cnt->data, (uint32_t)M,     \
              (uint32_t)n_expert, (uint32_t)n_local, (uint32_t)top_k, (uint32_t)lg_ld, (int)norm,\
-             (int32_t)base, prot)
+             (int32_t)base, prot, inv ? (int32_t*)inv->data : (int32_t*)nullptr)
     int rc;
     if (n_expert <= (long long)(8 * kWave)) {
         if      (nw == 8)  rc = GEN_RTS_L(8, 8);

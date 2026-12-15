@@ -221,7 +221,8 @@ struct Model {
     rad_buf b_ab = 0, b_gq = 0, b_gk = 0, b_gv = 0, b_gdec = 0, b_beta = 0, b_kkt = 0;
 
     /* the routed feed-forward's */
-    rad_buf b_rlogits = 0, b_eids = 0, b_ew = 0, b_sorted = 0, b_eoff = 0, b_ecnt = 0;
+    rad_buf b_rlogits = 0, b_eids = 0, b_ew = 0, b_sorted = 0, b_einv = 0, b_emap = 0;
+    rad_buf b_eoff = 0, b_ecnt = 0;
     rad_buf b_egu = 0, b_edn = 0, b_emoe = 0, b_sgu = 0, b_sout = 0, b_sgate = 0;
     ActQ  a_eff{}, a_sff{};
     /* The rotated codes of the block input, for the routed arm only: `q` and `s` are used and `x`
@@ -1126,6 +1127,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                          {g.n_layer + 1, m.moecfg.n_expert_all}, RAD_BUF_PERSIST);
     RAD_ARCH_TRY(rad_route_table(b, m.b_ecnt));
     m.b_sorted  = decl_b(b, nm.f("moe_sorted"), RAD_I32,     {ER});
+    if (g.world == 1 && !m.moecfg.calib) {
+        m.b_einv = decl_b(b, nm.f("moe_inv"), RAD_I32, {ER});
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_einv));
+    }
+    if (!m.moecfg.calib && m.moecfg.expert_iqr &&
+        m.moecfg.n_expert == m.moecfg.n_expert_all && m.moecfg.expert_base == 0) {
+        m.b_emap = decl_b(b, nm.f("moe_emap"), RAD_U32, {1 + 2 * (m.moecfg.n_expert + 64)});
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_emap));
+    }
     m.b_egu     = decl_b(b, nm.f("moe_egu"),    g.act_dtype, {ER, 2 * m.moecfg.n_ff_exp});
     m.a_eff.x   = decl_b(b, nm.f("moe_eff"),    g.act_dtype, {ER, m.moecfg.n_ff_exp});
     /* ER rows, not max_tok: an expert plane has one row per (token, slot). declare_qs's default
@@ -1278,7 +1288,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     MoeQ::Wire mw{};
     mw.x = m.b_h; mw.h = m.a_x; mw.hr = m.a_hr;
     mw.logits = m.b_rlogits; mw.ids = m.b_eids; mw.ew = m.b_ew;
-    mw.sorted = m.b_sorted;  mw.eoff = m.b_eoff; mw.ecnt = m.b_ecnt;
+    mw.sorted = m.b_sorted;  mw.inv = m.b_einv; mw.emap = m.b_emap;
+    mw.eoff = m.b_eoff; mw.ecnt = m.b_ecnt;
     mw.ecnt_pitch = m.moecfg.n_expert_all;
     mw.egu = m.b_egu; mw.eff = m.a_eff; mw.edn = m.b_edn; mw.moe = m.b_emoe;
     mw.sgu = m.b_sgu; mw.sff = m.a_sff; mw.sout = m.b_sout; mw.sgate = m.b_sgate;
@@ -1556,12 +1567,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * the buffers it reads are the block's outputs in declaration order. */
         {
             HyperConn::GatherSrc gs{};
-            gs.ye     = lay.mlp.w.edn;
-            gs.ew     = lay.mlp.w.ew;
-            gs.sorted = lay.mlp.w.sorted;
+            gs.ye       = lay.mlp.w.edn;
+            gs.ew       = lay.mlp.w.ew;
+            gs.inv_mode = lay.mlp.scatter_inv && lay.mlp.w.inv != 0;
+            gs.sorted   = gs.inv_mode ? lay.mlp.w.inv : lay.mlp.w.sorted;
+            gs.keep_y   = m.calib.on || m.moecfg.calib || dbg_resid_on();
             if (lay.mlp.gfold) { gs.sh = lay.mlp.w.sout; gs.sg = lay.mlp.w.sgate; }
-            gs.top_k  = lay.mlp.c.top_k;
-            gs.rows   = lay.mlp.c.rows;
+            gs.top_k    = lay.mlp.c.top_k;
+            gs.rows     = lay.mlp.c.rows;
             RAD_ARCH_TRY(lay.hc_ffn.declare_gather(b, gs));
             lay.mlp.gather_out_rows  = lay.hc_ffn.gather_rows;
             lay.mlp.gather_out_rows6 = lay.hc_ffn.gather_rows6;

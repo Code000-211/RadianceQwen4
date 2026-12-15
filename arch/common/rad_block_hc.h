@@ -145,6 +145,8 @@ struct HyperConn {
         rad_buf ye = 0, ew = 0, sorted = 0, sh = 0, sg = 0;   /* sh and sg: the shared arm, or 0 */
         int64_t top_k = 0;
         int64_t rows = 0;                                      /* one pass of the block, at most */
+        bool    inv_mode = false;                              /* `sorted` holds precomputed `inv` */
+        bool    keep_y = true;                                 /* whether `w.x.x` (`y`) is read later */
     };
     GatherSrc  gsrc{};
     rad_op     op_ar_gather_write = 0, op_ar_gather_write6 = 0;
@@ -164,7 +166,7 @@ struct HyperConn {
      * one, so together they take every message. */
     int ar_take() const { return op_ar_write6 ? kArOutBoth : kArOutExact; }
     bool takes_gather(int64_t T) const {
-        return takes_ar(T) && gather_taken(g, T, gather_rows, gather_rows6);
+        return (g.world == 1 ? op_write != 0 : takes_ar(T)) && gather_taken(g, T, gather_rows, gather_rows6);
     }
 
     /* `name` is the declared prefix -- "blk.7.attn_hc" -- and `src` the checkpoint side. */
@@ -177,6 +179,7 @@ struct HyperConn {
      * no checkpoint cut, and `prev` the connection whose gains and output this read consumes. */
     bool wread_takes(const HyperConn& prev, int64_t T, int64_t cut) const {
         return op_wread && T >= 1 && T <= wread_rows && prev.op_write && !prev.takes_ar(T)
+               && !prev.takes_gather(T)
                && prev.w.inj == inj_prev && prev.w.x.x == w.x.x && prev.w.h == w.h
                && (c.read_rows <= 0 || T <= c.read_rows) && (cut <= 0 || cut >= T);
     }
@@ -369,34 +372,53 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
 }
 
 inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
-    if (!op_ar_write || src.top_k <= 0 || !src.ye || !src.ew || !src.sorted) return RAD_OK;
-    /* Two or four ranks. At four only the exact form exists (op_ar_write6 is 0). Other widths keep
+    if ((g.world == 1 ? !op_write : !op_ar_write) || src.top_k <= 0 || !src.ye || !src.ew || !src.sorted) return RAD_OK;
+    /* One, two or four ranks. At one and four only the exact form exists (op_ar_write6 is 0). Other widths keep
      * the block's own gather and both bounds stay 0. */
-    if (g.world != 2 && g.world != 4) return RAD_OK;
+    if (g.world != 1 && g.world != 2 && g.world != 4) return RAD_OK;
+    if (g.world == 1 && !rad_op_declared(b, "ar_gather_hc_write")) return RAD_OK;
     const bool shared = src.sh && src.sg;
     gsrc = src;
-    /* Up to one pass's rows, capped at the write's own bound (ar_exact_write_rows): prefill chunks
-     * at two ranks, decode and verify steps at four. The kernel reads its slots from an LDS table
+    /* Up to one pass's rows, capped at the write's own bound (ar_exact_write_rows) on multi-rank: prefill chunks
+     * at one and two ranks, decode and verify steps at four. The kernel reads its slots from an LDS table
      * at decode and from an inverse table at a chunk. */
     int64_t rows = src.rows;
-    const int64_t ar_rows = ar_exact_write_rows(g);
-    if (rows > ar_rows) rows = ar_rows;
+    if (g.world == 1) {
+        if (rows > 64) rows = 64;
+    } else {
+        const int64_t ar_rows = ar_exact_write_rows(g);
+        if (rows > ar_rows) rows = ar_rows;
+    }
     if (rows < 1) return RAD_OK;
     const rad_buf rd[8] = { src.ye, src.ew, src.sorted, w.x.x, w.inj, w.h, src.sh, src.sg };
-    const rad_buf wr[2] = { w.x.x, w.h };
+    const rad_buf wr[2] = { w.h, w.x.x };
+    const bool keep_y = g.world != 1 || src.keep_y;
     /* One op per wire, the rotated form only beside the rotated write. An unresolved handle is 0:
      * the block keeps its gather and that wire's bound stays 0. */
-    op_ar_gather_write = RAD_OP(b, "ar_gather_hc_write",
-                                RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
-                                           RAD_INT("hc", c.hc), RAD_INT("top_k", src.top_k),
-                                           RAD_INT("world_size", g.world),
-                                           RAD_STR("dtype", g.dtype),
-                                           RAD_STR("act", shared ? "sigmoid" : "none"),
-                                           RAD_INT("wire", 0)),
-                                RAD_NOWEIGHTS);
+    if (g.world == 1) {
+        op_ar_gather_write = RAD_OP_OPT(b, "ar_gather_hc_write",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                                   RAD_INT("hc", c.hc), RAD_INT("top_k", src.top_k),
+                                                   RAD_INT("world_size", g.world),
+                                                   RAD_STR("dtype", g.dtype),
+                                                   RAD_STR("act", shared ? "sigmoid" : "none"),
+                                                   RAD_INT("wire", 0),
+                                                   RAD_INT("inv", src.inv_mode ? 1 : 0),
+                                                   RAD_INT("write_y", keep_y ? 1 : 0)),
+                                        RAD_NOWEIGHTS);
+    } else {
+        op_ar_gather_write = RAD_OP(b, "ar_gather_hc_write",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                               RAD_INT("hc", c.hc), RAD_INT("top_k", src.top_k),
+                                               RAD_INT("world_size", g.world),
+                                               RAD_STR("dtype", g.dtype),
+                                               RAD_STR("act", shared ? "sigmoid" : "none"),
+                                               RAD_INT("wire", 0)),
+                                    RAD_NOWEIGHTS);
+    }
     if (op_ar_gather_write) {
         RAD_ARCH_TRY(rad_op_reads (b, op_ar_gather_write, rd, shared ? 8 : 6));
-        RAD_ARCH_TRY(rad_op_writes(b, op_ar_gather_write, wr, 2));
+        RAD_ARCH_TRY(rad_op_writes(b, op_ar_gather_write, wr, keep_y ? 2 : 1));
         gather_rows = rows;
     }
     if (op_ar_write6) {
@@ -1121,7 +1143,7 @@ inline void HyperConn::write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) co
     if (takes_gather(T)) {
         const int64_t k = gsrc.top_k;
         const bool shared = gsrc.sh && gsrc.sg;
-        const rad_op op = ar_exact_write_takes(g, T) ? op_ar_gather_write : op_ar_gather_write6;
+        const rad_op op = (g.world == 1 || ar_exact_write_takes(g, T)) ? op_ar_gather_write : op_ar_gather_write6;
         RAD_ISSUE_N(c_, op, rows,
                     brows(gsrc.ye, rows * k), brow_slice(gsrc.ew, r0, rows, k),
                     brows(gsrc.sorted, rows * k),

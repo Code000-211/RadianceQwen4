@@ -348,7 +348,7 @@ SHAPE_FN(rmsnorm_add) {
 SHAPE_FN(hc_read) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M  = G("M"), n = G("n"), hc = G("hc"), lr = G("lowrank"), hn = hc * n;
-    const int64_t inject = GD("inject", 1), group  = G("group"), rotate = G("rotate");
+    const int64_t inject = GD("inject", 1), group  = G("group"), rotate = G("rotate"), plain = GD("plain", 1);
     Opd o;
     o.t(D, { M, hn });                          /* h */
     /* The gain is f32 in the container, not the activation dtype. */
@@ -356,7 +356,7 @@ SHAPE_FN(hc_read) {
     if (inject) o.t(D, { hc, hn }); else o.skip();   /* inject_w */
     o.t(D, { M, n });                           /* x */
     if (inject) o.t(D, { M, hc }); else o.skip();    /* inj */
-    if (group > 0) {
+    if (group > 0 && plain) {
         o.fp8({ M, n }).f32({ M, scale_groups(n, group) });
     } else o.skip(2);
     if (group > 0 && rotate) {
@@ -2058,7 +2058,7 @@ SHAPE_FN(router_topk_scatter) {
     if (M <= 0 || ne <= 0 || k <= 0 || k > ne || nl <= 0 || nl > ne) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { M, ne }).i32({ M, k }).t(D, { M, k }).i32({ M * k }).i32({ nl + 1 })
-        .i32({ nl }).finish("router_topk_scatter", operand, out);
+        .i32({ nl }).skip().finish("router_topk_scatter", operand, out);
 }
 
 /* The router GEMM's list, the pair's list, and -- with the gate present -- the gate's one-column
@@ -2072,7 +2072,7 @@ SHAPE_FN(router_gemm_topk_scatter) {
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { M, K }).t(D, { ne, K }).t(D, { 1, K }).t(D, { M, ne })
         .i32({ M, k }).t(D, { M, k }).i32({ M * k }).i32({ nl + 1 }).i32({ nl }).t(D, { M, 1 })
-        .finish("router_gemm_topk_scatter", operand, out);
+        .skip(2).finish("router_gemm_topk_scatter", operand, out);
 }
 
 /* `a_order` decides the activation's row count: one per token, or one per (token, slot) already

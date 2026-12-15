@@ -177,7 +177,17 @@ int ref_router_topk_scatter(const RadArgs* a, RadStream s) {
                               RAD_INT("expert_base", p_int(a, "expert_base", 0)),
                               RAD_STR("protect", p_str(a, "protect", nullptr)) };
     const RadArgs sa{ t2, 4, sp, 4, nullptr, 0, nullptr, a->rank, a->world_size };
-    return ref_moe_scatter(&sa, s);
+    const int sc = ref_moe_scatter(&sa, s);
+    if (sc != RAD_OK) return sc;
+    if (a->n_t > 6 && a->t[6].data) {
+        const int64_t T = numel(&a->t[3]);
+        int32_t* inv = (int32_t*)a->t[6].data;
+        const int32_t* srt = (const int32_t*)a->t[3].data;
+        for (int64_t i = 0; i < T; ++i) inv[i] = -1;
+        for (int64_t r = 0; r < T; ++r)
+            if (srt[r] >= 0 && srt[r] < T) inv[srt[r]] = (int32_t)r;
+    }
+    return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ router_gemm_topk_scatter */
@@ -225,7 +235,39 @@ int ref_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
      * through. */
     const RadTensor t6[] = { a->t[3], a->t[4], a->t[5], a->t[6], a->t[7], a->t[8] };
     const RadArgs   fa{ t6, 6, a->p, a->n_p, nullptr, 0, nullptr, a->rank, a->world_size };
-    return ref_router_topk_scatter(&fa, s);
+    const int sc = ref_router_topk_scatter(&fa, s);
+    if (sc != RAD_OK) return sc;
+    const int64_t T = numel(&a->t[6]);
+    if (a->n_t > 10 && a->t[10].data) {
+        int32_t* inv = (int32_t*)a->t[10].data;
+        const int32_t* srt = (const int32_t*)a->t[6].data;
+        for (int64_t i = 0; i < T; ++i) inv[i] = -1;
+        for (int64_t r = 0; r < T; ++r)
+            if (srt[r] >= 0 && srt[r] < T) inv[srt[r]] = (int32_t)r;
+    }
+    if (a->n_t > 11 && a->t[11].data) {
+        uint32_t* mp = (uint32_t*)a->t[11].data;
+        const uint32_t cap = (uint32_t)((numel(&a->t[11]) - 1) / 2);
+        const int32_t* off = (const int32_t*)a->t[7].data;
+        uint32_t o = 0;
+        for (int64_t e = 0; e < nl; ++e) {
+            const uint32_t lo = (uint32_t)off[e] < (uint32_t)T ? (uint32_t)off[e] : (uint32_t)T;
+            const uint32_t hi = (uint32_t)off[e + 1] < (uint32_t)T ? (uint32_t)off[e + 1] : (uint32_t)T;
+            const uint32_t m = hi > lo ? hi - lo : 0u;
+            for (uint32_t r = 0; r < m && o < cap; r += 16u, ++o) {
+                const uint32_t nr = (m - r < 16u) ? (m - r) : 16u;
+                mp[1u + 2u * o] = (uint32_t)e | (nr << 16);
+                mp[2u + 2u * o] = lo + r;
+            }
+        }
+        const uint32_t live = (uint32_t)off[nl] < (uint32_t)T ? (uint32_t)off[nl] : (uint32_t)T;
+        for (uint32_t r = live; r < (uint32_t)T && o < cap; r += 16u, ++o) {
+            mp[1u + 2u * o] = 0xFFFFFFFFu;
+            mp[2u + 2u * o] = r;
+        }
+        mp[0] = o;
+    }
+    return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ moe_gemm, moe_gemm_q */
