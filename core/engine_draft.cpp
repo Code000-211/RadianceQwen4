@@ -725,7 +725,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
         for (int i = 0; i < n; ++i) {
-            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], couple_draw_stage_[(size_t)i].mode != 1);
+            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], (couple_draw_stage_[(size_t)i].mode & 0xFFu) != 1u);
             depth_of_[(size_t)i] = 0;
         }
         /* --draft-depth-load: the next verify's rows beside the drafting sequences' (the plan's
@@ -904,7 +904,7 @@ int Engine::finish_serial_drafter(const StepOut& so) {
                 e.suffix || e.card < 0 || (size_t)e.card >= couple_by_card_.size())
                 continue;
             const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
-            if (d.seq != e.seq || d.mode != 1) continue;
+            if (d.seq != e.seq || (d.mode & 0xFFu) != 1u) continue;
             /* --draft-depth-load: the chain this verify settled, with the confidences its
              * decisions read, for the online calibration. */
             if (depth_online_on_ && (size_t)e.card < depth_pend_.size()) {
@@ -1227,6 +1227,26 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     /* --draft-depth adaptive on a block drafter (DFlash2): truncate each row's verified draft
      * count from the running draft-head confidence product before issue_ahead launches verify. */
     if (depth_cfg_.on && mtp_couple_ && !tree_) {
+        const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
+        const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
+        bool any_coupled = false;
+        for (int i = 0; i < n; ++i) {
+            if ((couple_draw_stage_[(size_t)i].mode & 0xFFu) == 1u) {
+                any_coupled = true;
+                break;
+            }
+        }
+        /* Greedy / uncoupled batches need no device confidence readback: skip the host GPU sync
+         * so issue_ahead overlaps trunk verify dispatch with the running DFlash2 context+query,
+         * and cap uncoupled verify depth at df2_lawless_ (or depth_cfg_.lawless=3 by default)
+         * instead of verifying all mx=7 tail drafts with <15% marginal acceptance. */
+        if (!any_coupled) {
+            const int law = df2_lawless_ > 0 ? df2_lawless_
+                          : (depth_cfg_.lawless > 0 ? depth_cfg_.lawless : mx);
+            const int k_greedy = std::min(std::max(law, mn), mx);
+            for (int i = 0; i < n; ++i) depth_of_[(size_t)i] = k_greedy;
+            return RAD_OK;
+        }
         RAD_TRY(rad_event_record(depth_ev_[0], r0.ctx.stream()));
         const auto t_spin = std::chrono::steady_clock::now();
         while (!stopping_.load(std::memory_order_relaxed)) {
@@ -1240,8 +1260,6 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
 #endif
         }
         RAD_TRY(rad_event_sync(depth_ev_[0]));
-        const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
-        const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
         if (df2_lawless_ > 0) {
             for (int i = 0; i < n; ++i)
                 depth_of_[(size_t)i] = draft_depth_block_cut(couple_readback_ + i, couple_rows_, mn,

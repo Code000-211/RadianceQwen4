@@ -1244,13 +1244,27 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
 /* ------------------------------------------------------------------------------ the context pass */
 
 inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
-    const int64_t T = batch->n_tok;
-    if (T <= 0) return;
+    const int64_t T_all = batch->n_tok;
+    if (T_all <= 0) return;
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
-    const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
+    const int32_t* slot_all = kvb ? kvb->slot_mapping : nullptr;
+    int64_t r0 = 0, T = T_all;
+    if (batch->n_seq == 1 && batch->n_checkpoints == 0 && cfg.window > 0) {
+        const int64_t bsz = (kvb && kvb->block_size > 0) ? kvb->block_size : 64;
+        const int64_t keep = cfg.window + bsz;
+        if (T_all > keep) {
+            r0 = ((T_all - keep) / bsz) * bsz;
+            T  = T_all - r0;
+        }
+    }
+    const int32_t* slot = slot_all ? (slot_all + r0) : nullptr;
+    const int32_t* pos  = batch->positions ? (batch->positions + r0) : nullptr;
+    const RadOperand src_rows = r0 > 0
+        ? brow_slice(w.src, r0, T, cfg.n_taps * g.n_embd)
+        : brows(w.src, T);
 
-    /* As wide as the prefill chunk, one launch per op (the fp8a8 pair covers every M). */
-    RAD_ISSUE_N(c, op_qsrc, T, brows(w.src, T), brows(w.srcq, T), brows(w.srcs, T));
+    /* As wide as the surviving window of the prefill chunk, one launch per op. */
+    RAD_ISSUE_N(c, op_qsrc, T, src_rows, brows(w.srcq, T), brows(w.srcs, T));
     if (fc_rows) {
         RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),
                     brows(w.cpart, T), RAD_NONE, w_fc.bref());
@@ -1286,13 +1300,13 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
         }
         if (op_cqkr[i]) {
             RAD_ISSUE_N(c, op_cqkr[i], T, brows(w.ck, T), brows(w.ck, T), brows(w.cv, T),
-                        praw(batch->positions, RAD_I32, T), RAD_W(w_kn[i]), RAD_W(w_kn[i]),
+                        praw(pos, RAD_I32, T), RAD_W(w_kn[i]), RAD_W(w_kn[i]),
                         praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
             continue;
         }
         RAD_ISSUE_N(c, op_cknorm[i], T * g.n_head_kv,
                     brows(w.ck, T), RAD_W(w_kn[i]), brows(w.ck, T));
-        RAD_ISSUE_N(c, op_crope, T, brows(w.ck, T), praw(batch->positions, RAD_I32, T));
+        RAD_ISSUE_N(c, op_crope, T, brows(w.ck, T), praw(pos, RAD_I32, T));
         RAD_ISSUE_N(c, op_cstore, T, brows(w.ck, T), brows(w.cv, T),
                     praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
     }
@@ -1759,6 +1773,10 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
             return RAD_E_UNSUPPORTED;
         }
         dc.q_temp = 0.6;
+        if (const char* qt = std::getenv("RADIANCE_DFLASH_Q_TEMP")) {
+            const double v = std::atof(qt);
+            if (v > 0.0) dc.q_temp = v;
+        }
         dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
                                  {dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
         dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
