@@ -52,6 +52,22 @@ End-to-end [BetterBench](https://github.com/GGZ14/BetterBench) (`--quick`, `temp
 | **32,000** | 23,576 | **9,574.2** | **9,699.1** | 2,460.7 | | **`c = 8`** | **712.8** | **111.9** | 108.0 |
 | **64,000** | 47,062 | **9,623.5** | **9,658.6** | 4,888.0 | | | | | |
 
+### 3. Single-Stream Decode at `temperature = 1.0`: `TP=1` vs. `TP=2` (Auto Per-Request DFlash2 `q_temp` + Router `m.b_emap`)
+
+Measured with [BetterBench](https://github.com/GGZ14/BetterBench) `--quick --decode` (`temperature=1.0`, `40` runs across `8` categories, **no** `RADIANCE_DFLASH_Q_TEMP` env override — each request's sampling temperature is automatically packed into `RadMtpCoupleDraw::mode` bits `8..31` for DFlash2):
+
+| Category | `TP=1` Fixed `q_temp=0.6` (`tok/s`) | **`TP=1` Auto `q_temp`** (`tok/s` · `upd p50`) | **`TP=2` Auto `q_temp` + `m.b_emap`** (`tok/s` · `upd p50`) | `TP=2` vs. `TP=1` |
+| :--- | ---: | ---: | ---: | ---: |
+| **math** | 391.9 | **452.3** (`11.6 ms`) | **603.2** (`8.7 ms`) | `+33.4%` |
+| **json** | 345.3 | **442.9** (`11.5 ms`) | **522.8** (`8.3 ms`) | `+18.0%` |
+| **code** | 291.4 | **325.0** (`10.5 ms`) | **468.0** (`7.9 ms`) | `+44.0%` |
+| **file_edit** | 305.4 | **330.8** (`10.9 ms`) | **420.9** (`7.9 ms`) | `+27.2%` |
+| **reasoning** | 293.2 | **287.5** (`10.3 ms`) | **400.8** (`7.6 ms`) | `+39.4%` |
+| **summarization** | 280.5 | **290.9** (`11.1 ms`) | **398.1** (`8.1 ms`) | `+36.9%` |
+| **chat** | 202.8 | **246.3** (`10.1 ms`) | **315.7** (`7.6 ms`) | `+28.2%` |
+| **prose** | 217.9 | **213.5** (`10.0 ms`) | **301.5** (`7.5 ms`) | `+41.2%` |
+| **Combined (weighted)** | **289.1** | **315.6** (`+9.2%`, TTFT `37 ms`, p99 `13.3 ms`) | **426.1** (TTFT `28 ms`, p99 `9.8 ms`) | **`+35.0%`** |
+
 ---
 
 ## Kernel, AQL `PassTape` & Runtime Optimizations
@@ -59,7 +75,7 @@ End-to-end [BetterBench](https://github.com/GGZ14/BetterBench) (`--quick`, `temp
 1. **Lossless `0-ULP` BF16 WMMA HyperConnections, Tile-0 Injection (`68 -> 64` WGs) & Non-Temporal Prefill Combine (`libr4d/r4d_hc_bf16.hip`):**
    - Upstream Radiance 2.9.0 gated `Form G` (`hc_read_g_down_kernel` + `hc_up_w_kernel`), `Form S`, and `Kernel B3` on `f8 == true` (FP8 weights). Generalized all three to `template <..., bool F8>` using RDNA4 `v_wmma_f32_16x16x16_bf16` with `0 ULP` difference, eliminated unused `.plain.q8/.plain.s8` buffers on rotated HC reads (`plain=0`), folded the 4-row `injw` projection into Tile 0 of `hc_read_g_down_kernel` (`68 -> 64` WGs = 1 wave on 64-CU R9700), added non-temporal `uint4` loads/stores on `h` for prefill combine (`hc_write_body` `rows >= 256` + `hc_up_mix_wide_kernel`), and implemented opt-in `hc_read_gw_fused_kernel` (`RADIANCE_HC_GW_FUSE=1`).
 2. **Specialized `TP=1` MoE, Inverse-Router, GDN `VS=2/4` Anchor-Replay & Direct PLE VRAM Gather:**
-   - **Precomputed Router Inverse Map (`inv`) & Run-Map (`w.emap`):** Extended `router_gemm_topk_scatter_bf16` (`libr4d/r4d_moe.hip`, `libr4d/r4d_moe_sort.h`) and `router_topk_scatter_bf16` (`libgeneric/gen_router.hip`) to emit `inv` + compact run-map `w.emap` directly during top-K routing.
+   - **Precomputed Router Inverse Map (`inv`) & Run-Map (`w.emap`):** Extended `router_gemm_topk_scatter_bf16` (`libr4d/r4d_moe.hip`, `libr4d/r4d_moe_sort.h`) and `router_topk_scatter_bf16` (`libgeneric/gen_router.hip`) to emit `inv` (`TP=1`) + compact run-map `w.emap` (`TP=1`, `TP=2`, `TP=4`) directly during top-K routing.
    - **Fused Single-Rank Gather + 4-Stream HC Write (`libr4d/r4d_ar_entry.hip`):** Specialized `ar_gather_hc_write_1rank` for `inv=1` and `write_y=0`, with AQL-chain-aware block sizing (`NTHR=128` for `M <= 2`, `NTHR=256` for `M >= 3`).
    - **Cold-Cache-Tuned `TP=1` IQR/W4NL Dispatch & Tight Prefill Grid (`libr4d/r4d_moe_iqr.hip`):** Tuned `TP=1` `launch_form` (`down` `(1,4,1)` across `M=1..8`, `gate_up` `(1,4,1)` for `M=1..6` and `(4,2,1)` for `M=7..8`, `YFAST=2`) and tightened `pack_grid_cap` (`-35% to -44%` empty Gate/Up WGs).
    - **Direct PLE VRAM Gather (`arch/qwen4exp_fp8/rad_block_ple.h`):** When `rad_op_domain(c_, op_gather) == RAD_DOMAIN_DEVICE` (`--ngram-placement ram`/`vram`), `embed_lookup_q` writes directly into VRAM (`b_embd`), eliminating `copy2d_vec16_kernel` (`740 -> 739` chained trunk dispatches, `-21 MiB` PCIe round-trip/chunk).
@@ -68,6 +84,7 @@ End-to-end [BetterBench](https://github.com/GGZ14/BetterBench) (`--quick`, `temp
    - Eliminated overlapping QSA tail windows in `rad_qsa.h`, added causal early-exit tile skipping (`wb0 >= (max_pos + 1) / ratio`) before query loads in `qsa_score_mx_kernel`, and pre-populated `PassTape`-invariant pinned window tables (`m.pipe_cu_h`) in `qwen4exp_fp8.cpp` for multi-chunk `64k+` prefills (`10,299 -> 9,624 tok/s` across `2k..64k`).
 4. **DFlash2 Block-Diffusion Drafter Chaining (`99.12%` chained), Sliding-Window Prefill Cap, Greedy Host-Wait Bypass & `--replace-draft`:**
    - Added scalar-cache-safe `r4dchain` templates (`r4d_chain_flush_scalar()` at instruction 0) to `libr4d/r4d_gemm_mxfp4a8_gemv.hip` and `head_dim=128` kernels (`996.2 -> 772.3 µs/draft-step`), capped DFlash2 prefill context building to its `512`-token sliding window (`arch/common/rad_block_dflash2.h`), and bypassed `rad_event_sync(depth_ev_)` host stalls on greedy/uncoupled verify batches (`core/engine_draft.cpp`, `lawless=3`).
+   - **Automatic Per-Request DFlash2 `q_temp` Coupling (`abi/rad_spechub.h`, `core/sched/mtp_couple_plan.h`, `plugin/spechub/spechub.hip`):** Packs each sampled request's `sp.temp` (as milli-temperature) into bits `8..31` of `RadMtpCoupleDraw::mode` with zero ABI size change (`RADIANCE_DFLASH_Q_TEMP` remains available as an explicit global override), boosting `temperature=1.0` BetterBench decode by `+9.2%` (`289.1 -> 315.6 tok/s` on `TP=1`, `426.1 tok/s` on `TP=2`).
    - Added `rad-convert --replace-draft` (`tools/rad_add_vision.cpp`, `tools/rad_convert.cpp`) to hot-swap upgraded DFlash2 safetensors drafters (such as [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) quantized with `fwht128` INT8) into an existing `.rad` container while **preserving the target container's 2-bit `u2` `dflash.draft_head.weight` verbatim**.
 5. **Unbroken `100.0%` Chained Trunk `PassTape` (`740/740` Chained Dispatches) & Formal `23/23` Z3 / `radisa` Hardware Safety:**
    - Vectorized `copy2d_vec16_kernel<r4dchain>` in `gen_rad_cast`, gated PLE `embed_lookup_q_kernel` chaining on `grid.x <= 64`, normalized explicit struct padding + `__builtin_clear_padding` in `R4D_EMIT`/`GEN_EMIT`, and compiled hot RDNA4 kernels with [`Prism`](https://github.com/Code000-211/Prism) VOPD dual-issue + [`radisa`](https://github.com/Code000-211/radiance-rdna4-isa-suite) (`23/23` `radmath audit-libr4d` PROVED; `0` new ISA hazards).
@@ -78,7 +95,7 @@ End-to-end [BetterBench](https://github.com/GGZ14/BetterBench) (`--quick`, `temp
 
 - **`1× R9700` (`TP=1`, `32 GiB` VRAM, BF16 KV — `208.8 tok/s` Prod Median / `226.8 tok/s` Weighted):** [`configs/qwen4_35b_a3b_tp1_r9700.yaml`](configs/qwen4_35b_a3b_tp1_r9700.yaml)
 - **`1× R9700` (`TP=1`, `32 GiB` VRAM, `i8` KV + `ngram-placement: ram` — `324.7 tok/s` BetterBench Weighted Median / `260.0 tok/s` Standalone Prod Median / `10,228 tok/s` Prefill):** [`configs/qwen4_35b_a3b_tp1_r9700_i8kv.yaml`](configs/qwen4_35b_a3b_tp1_r9700_i8kv.yaml)
-- **`2× R9700` (`TP=2`, `64 GiB` VRAM, `i8` KV + `ngram-placement: ram` — `308.8 tok/s` Prod Median / `327.2 tok/s` Weighted / `12,727 tok/s` `4k` Prefill):** [`configs/qwen4_35b_a3b_tp2_2x_r9700.yaml`](configs/qwen4_35b_a3b_tp2_2x_r9700.yaml)
+- **`2× R9700` (`TP=2`, `64 GiB` VRAM, `i8` KV + `ngram-placement: ram` — `426.1 tok/s` BetterBench `temp=1.0` Weighted Median / `603.2 tok/s` Math / `12,727 tok/s` `4k` Prefill):** [`configs/qwen4_35b_a3b_tp2_2x_r9700.yaml`](configs/qwen4_35b_a3b_tp2_2x_r9700.yaml)
 
 ### Best `TP=1` Config (`1×` R9700 `32 GiB`, `i8` KV + `incoai` DFlash2)
 
@@ -97,6 +114,41 @@ models:
     tp: 1
     max-model-len: 73728          # 32768 for minimal RAM; 73728 fits easily on 32 GiB with i8 KV
     max-num-seqs: 8               # 1 for dedicated solo stream; 8 for concurrent serving (up to 725 tok/s agg)
+    mm-max-patches: 0
+    embedding-placement: vram
+    ngram-placement: ram
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 2048
+    prefill-span: 4
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    kv-cache-dtype: i8
+    weight-prefetch: off
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.55
+    draft-hybrid: on
+```
+
+### Best `TP=2` Config (`2×` R9700 `64 GiB`, `i8` KV + `incoai` DFlash2)
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx,libgeneric,spechub
+cards: all
+memory:
+  gpu-headroom-mib: 512
+models:
+  qwen4-35b-a3b-iq4r:
+    # Built via `rad-convert --replace-draft` (or use `qwen4-35b-a3b-iq4r-v4-df2.rad`).
+    model: /path/to/qwen4-35b-a3b-iq4r-v4-incoai-df2.rad
+    tp: 2
+    max-model-len: 73728          # 32768..131072+ fits easily on 2x 32 GiB with i8 KV
+    max-num-seqs: 8               # 1 for dedicated solo stream; 8 for concurrent serving
     mm-max-patches: 0
     embedding-placement: vram
     ngram-placement: ram
