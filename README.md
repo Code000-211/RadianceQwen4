@@ -79,6 +79,41 @@ End-to-end [BetterBench](https://github.com/GGZ14/BetterBench) (`--quick`, `temp
 - **`1× R9700` (`TP=1`, `32 GiB` VRAM, `i8` KV + `ngram-placement: ram` — `324.7 tok/s` BetterBench Weighted Median / `260.0 tok/s` Standalone Prod Median / `10,228 tok/s` Prefill):** [`configs/qwen4_35b_a3b_tp1_r9700_i8kv.yaml`](configs/qwen4_35b_a3b_tp1_r9700_i8kv.yaml)
 - **`2× R9700` (`TP=2`, `64 GiB` VRAM, `i8` KV + `ngram-placement: ram` — `308.8 tok/s` Prod Median / `327.2 tok/s` Weighted / `12,727 tok/s` `4k` Prefill):** [`configs/qwen4_35b_a3b_tp2_2x_r9700.yaml`](configs/qwen4_35b_a3b_tp2_2x_r9700.yaml)
 
+### Best `TP=1` Config (`1×` R9700 `32 GiB`, `i8` KV + `incoai` DFlash2)
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx,libgeneric,spechub
+cards: all
+memory:
+  gpu-headroom-mib: 512
+models:
+  qwen4-35b-a3b-iq4r:
+    # Built via `rad-convert --replace-draft` (or use `qwen4-35b-a3b-iq4r-v4-df2.rad`).
+    model: /path/to/qwen4-35b-a3b-iq4r-v4-incoai-df2.rad
+    tp: 1
+    max-model-len: 73728          # 32768 for minimal RAM; 73728 fits easily on 32 GiB with i8 KV
+    max-num-seqs: 8               # 1 for dedicated solo stream; 8 for concurrent serving (up to 725 tok/s agg)
+    mm-max-patches: 0
+    embedding-placement: vram
+    ngram-placement: ram
+    max-num-batched-tokens: 8192
+    checkpoint-interval: 2048
+    prefill-span: 4
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    kv-cache-dtype: i8
+    weight-prefetch: off
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.55
+    draft-hybrid: on
+```
+
 > **Why `weight-prefetch: off` matters on Qwen4:** Because Qwen4 fits 100% in VRAM (`20.6 GiB` on `TP=1`, `11.3 GiB/card` on `TP=2` with `ngram-placement: ram`), turning off `weight-prefetch` eliminates `80× r4dchain_prefetch` launches per pass (`-513.9 µs/pass` = `6.87%` of trunk time saved!).
 
 ---
