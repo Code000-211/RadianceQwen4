@@ -273,9 +273,9 @@ struct Model {
      * spanned step sorts its slots once and each expert's run is the step's. A sizing declare
      * takes it from the real one, as span_on. */
     bool      pass_step = false;
-    /* {0, pass, T} for a step wider than a pass (pipe_bounds): the windows of the indexer's score
-     * plane and the delta net's pieces. A transient (declare), uploaded by every step that reads
-     * it -- the first two from the pinned host copy `pipe_cu_h`, made once. */
+    /* {0, pass, T, 0, tail_wn} for a step wider than a pass (pipe_bounds): the windows of the
+     * indexer's score plane and the delta net's pieces. A transient (declare), uploaded from a
+     * small pinned host ring `pipe_cu_h` by every step that reads it. */
     rad_buf   b_pipe_cu = 0;
     int32_t*  pipe_cu_h = nullptr;
     bool      pipe_cu_tried = false;
@@ -981,7 +981,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * activation by 256 bytes, which on Flash-Next at four ranks slows the MoE gather by 73 % and
      * a prefill by 3 %. Every step that reads it rewrites it (pipe_bounds). */
     if (m.span_on)
-        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {4});
+        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {8});
     /* Under a span every connection reads a step wider than a pass a pass at a time
      * (HyperConn::read_pieces, and the pipelined step's own reads), so the reads are declared no
      * wider than a pass and their scratch is sized for that band. */
@@ -1983,12 +1983,18 @@ static void mix_ar_piece(void* u, int64_t r0, int64_t n) {
  * wider than a pass (no b_pipe_cu) or the pinned copy could not be allocated. */
 static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     if (!m.b_pipe_cu) return nullptr;
+    const size_t pr = (size_t)(m.piece_rows > 0 ? m.piece_rows : 2048);
     if (!m.pipe_cu_tried) {
         m.pipe_cu_tried = true;
-        m.pipe_cu_h = (int32_t*)rad_dev_alloc(2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = (int32_t*)rad_dev_alloc((2 + 2 * pr) * sizeof(int32_t),
+                                              RAD_MEM_HOST_PINNED);
         if (m.pipe_cu_h) {
             m.pipe_cu_h[0] = 0;
             m.pipe_cu_h[1] = (int32_t)m.piece_rows;
+            for (size_t r = 0; r < pr; ++r) {
+                m.pipe_cu_h[2 + 2 * r + 0] = 0;
+                m.pipe_cu_h[2 + 2 * r + 1] = (int32_t)(r > 0 ? r : pr);
+            }
         } else if (m.g.rank == 0) {
             fprintf(stderr, "radiance: qwen4exp: no pinned host memory for the window bounds; a "
                             "step wider than a pass cannot run\n");
@@ -1999,8 +2005,12 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     if (!d) return nullptr;
     if (batch->n_tok > m.piece_rows && batch->n_seq == 1) {
         const RadStream s = rad_stream(c);
+        const size_t rem = (size_t)(batch->n_tok % m.piece_rows);
         if (rad_memcpy_async(d, m.pipe_cu_h, 2 * sizeof(int32_t), s) != RAD_OK ||
             rad_memcpy_async(d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) != RAD_OK)
+            return nullptr;
+        if (rem > 0 &&
+            rad_memcpy_async(d + 3, m.pipe_cu_h + 2 + 2 * rem, 2 * sizeof(int32_t), s) != RAD_OK)
             return nullptr;
     }
     return d;
