@@ -1162,7 +1162,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
         const float sc = __frsqrt_rn(tot * (1.0f / RU_V) + neps);
         for (int r = tid; r < RU_V; r += THR) {
           const unsigned short zr = zg[(size_t)tok * zg_pitch + (size_t)hv * RU_V + r];
-          const unsigned short ob = f2bf(vs_base[r] * sc * nw[r] * ru_act(bf2f(zr), nact));
+          const unsigned short ob = f2bf(vs_base[r] * (sc * nw[r] * ru_act(bf2f(zr), nact)));
           o[((size_t)tok * H + hv) * RU_V + r] = ob;
           if (oq) srot[tb * RU_V + r] = ob;
         }
@@ -1422,7 +1422,7 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
   const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
   if (oq_i8 == 2 && anc && !w_f32 && !sdt && N * H <= 32) {
     const int env_vs = ru_vs_env();
-    const int vs = env_vs ? env_vs : (N * H <= 16 ? 2 : 1);
+    const int vs = env_vs ? env_vs : (N * H <= 8 ? 2 : 1);
     if (vs > 1) {
       const dim3 vgrid((unsigned)(N * H * vs)), vblk((unsigned)(RU_V / vs * 2));
 #define RC_VS_CH(VSC, NTC, CH_)                                                                \

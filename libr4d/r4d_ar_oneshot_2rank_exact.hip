@@ -407,7 +407,7 @@ __global__ void r4d_ar_hc_write_reg_kernel(
 
 // The gather's write in the register form: the LDS slot table as r4d_ar_gather_hc_write_kernel
 // builds it, then one word a thread, gathered, pushed and kept. Decode table only (no inverse).
-template <class CH>
+template <class CH, bool INV = false>
 __global__ void r4d_ar_gather_hc_write_reg_kernel(
     int4* __restrict__ y4, int4* peer_base, const int4* my_base, unsigned int* peer_flags,
     unsigned int* my_flags, unsigned int* seq_ctrs, const unsigned short* __restrict__ inj,
@@ -443,27 +443,29 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
   int4* ps = peer_base + (size_t)slot * slot_stride16;
   const int4* ms = my_base + (size_t)slot * slot_stride16;
 
-  /* Slot table, as r4d_ar_gather_hc_write_kernel's. */
-  for (int x = tid; x < nrow * K; x += nt) s_i[x] = -1;
-  __syncthreads();
-  {
-    const int lo = row_lo * K, hi = (row_lo + nrow) * K;
-    for (int i = tid; i < G.T; i += nt) {
-      const int f = G.sorted[i];
-      if (f >= lo && f < hi) s_i[f - lo] = i;
+  /* Slot table, as r4d_ar_gather_hc_write_kernel's; skipped when precomputed `inv` is passed. */
+  if constexpr (!INV) {
+    for (int x = tid; x < nrow * K; x += nt) s_i[x] = -1;
+    __syncthreads();
+    {
+      const int lo = row_lo * K, hi = (row_lo + nrow) * K;
+      for (int i = tid; i < G.T; i += nt) {
+        const int f = G.sorted[i];
+        if (f >= lo && f < hi) s_i[f - lo] = i;
+      }
     }
+    for (int x = tid; x < nrow * K; x += nt)
+      s_w[x] = bf2f(G.ew[(long)(row_lo + x / K) * G.ew_ld + x % K]);
+    if (G.sh)
+      for (int r = tid; r < nrow; r += nt) {
+        const float v0 = bf2f(G.sg[(long)(row_lo + r) * G.sg_ld]);
+        s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+      }
+    __syncthreads();
   }
-  for (int x = tid; x < nrow * K; x += nt)
-    s_w[x] = bf2f(G.ew[(long)(row_lo + x / K) * G.ew_ld + x % K]);
-  if (G.sh)
-    for (int r = tid; r < nrow; r += nt) {
-      const float v0 = bf2f(G.sg[(long)(row_lo + r) * G.sg_ld]);
-      s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
-    }
-  __syncthreads();
 
   int4 v = make_int4(0, 0, 0, 0);
-  if (live) v = r4d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, row, row - row_lo, i0);
+  if (live) v = r4d_ar_gather_word<INV>(G, INV ? G.sorted : nullptr, s_i, s_w, s_g, row, row - row_lo, i0);
   int4 m = make_int4(0, 0, 0, 0);
   r4d_ar_word_handshake(peer_flags, my_flags, nbw, (unsigned)slot, (unsigned)b, s, drain,
       [&](unsigned int& hh) {
@@ -1085,11 +1087,12 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
   if (cod && wmax_c >= 32) wmax = wmax_c;
   else if (cod && inv != 0 && n16 > nb) wmax = 1;
   else cod = false;
+  const bool inv_in = (inv == -1L);
+  const int* const inv_ptr = inv_in ? (const int*)sorted : (const int*)inv;
   const int nb_min = (n16 + wmax - 1) / wmax;
-  /* Use the inverse table when the LDS table would need more blocks than requested (a prefill
-   * chunk, never a decode step); both ranks decide from the same M and n. The block count stays
-   * the requested one: at a 2048-row chunk, 48, 96 and 192 blocks are no faster than 24. */
-  const bool by_inv = inv != 0 && nb_min > nb;
+  /* Use the inverse table when precomputed (`inv_in`) or when the LDS table would need more blocks
+   * than requested; both ranks decide from the same M and n. */
+  const bool by_inv = inv_in || (inv != 0 && nb_min > nb);
   if (!by_inv && nb < nb_min) nb = nb_min;
   if (nb > n16) nb = n16;
   if (cod && nb > n16 / 32) nb = n16 / 32;
@@ -1125,8 +1128,9 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
         inv_, (long long*)gate, (unsigned int*)gate_ctr, stg)
     if (by_inv) {
-      r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
-      R4D_ARGHWS(2, R4dUnchained, (const int*)inv);
+      if (!inv_in) r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+      if (inv_in && chain) R4D_ARGHWS(2, r4dchain, inv_ptr);
+      else                 R4D_ARGHWS(2, R4dUnchained, inv_ptr);
     } else if (chain) {
       R4D_ARGHWS(1, r4dchain, nullptr);
     } else {
@@ -1142,28 +1146,31 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
         inv_, (long long*)gate, (unsigned int*)gate_ctr)
     if (by_inv) {
-      r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
-      R4D_ARGHWC(2, R4dUnchained, (const int*)inv);
+      if (!inv_in) r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+      if (inv_in && chain) R4D_ARGHWC(2, r4dchain, inv_ptr);
+      else                 R4D_ARGHWC(2, R4dUnchained, inv_ptr);
     } else if (chain) {
       R4D_ARGHWC(1, r4dchain, nullptr);
     } else {
       R4D_ARGHWC(1, R4dUnchained, nullptr);
     }
 #undef R4D_ARGHWC
-  } else if (!by_inv && ar_reg_form(n16, nb, nt, hc, stage)) {
+  } else if ((!by_inv || inv_in) && ar_reg_form(n16, nb, nt, hc, stage)) {
     /* Tests only: every push lands after its flag (drain 4). */
     const int dr = g_ar_late_push ? 4 : (int)drain;
-#define R4D_ARGHWR(CH_)                                                                         \
-    r4d_ar_gather_hc_write_reg_kernel<CH_><<<nb, nt, 0, st>>>(                                  \
+#define R4D_ARGHWR(CH_, INV_)                                                                   \
+    r4d_ar_gather_hc_write_reg_kernel<CH_, INV_><<<nb, nt, 0, st>>>(                            \
         (int4*)y, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned*)peer_flags,         \
         (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, \
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, dr, nbw, G, (long long*)gate,    \
         (unsigned int*)gate_ctr)
-    if (chain) R4D_ARGHWR(r4dchain); else R4D_ARGHWR(R4dUnchained);
+    if (inv_in) { if (chain) R4D_ARGHWR(r4dchain, true);  else R4D_ARGHWR(R4dUnchained, true); }
+    else        { if (chain) R4D_ARGHWR(r4dchain, false); else R4D_ARGHWR(R4dUnchained, false); }
 #undef R4D_ARGHWR
   } else if (by_inv) {
-    r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
-    R4D_ARGHW(true, R4dUnchained, (const int*)inv);
+    if (!inv_in) r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+    if (inv_in && chain) R4D_ARGHW(true, r4dchain, inv_ptr);
+    else                 R4D_ARGHW(true, R4dUnchained, inv_ptr);
   } else if (chain) {
     R4D_ARGHW(false, r4dchain, nullptr);
   } else {

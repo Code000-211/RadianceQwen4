@@ -414,7 +414,8 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
                                             RAD_INT("world_size", g.world),
                                             RAD_STR("dtype", g.dtype),
                                             RAD_STR("act", shared ? "sigmoid" : "none"),
-                                            RAD_INT("wire", 0)),
+                                            RAD_INT("wire", 0),
+                                            RAD_INT("inv", (g.world == 2 && src.inv_mode) ? 1 : 0)),
                                  RAD_NOWEIGHTS);
     }
     if (op_ar_gather_write) {
