@@ -68,6 +68,18 @@ Measured with [BetterBench](https://github.com/GGZ14/BetterBench) `--quick --dec
 | **prose** | 217.9 | **213.5** (`10.0 ms`) | **301.5** (`7.5 ms`) | `+41.2%` |
 | **Combined (weighted)** | **289.1** | **315.6** (`+9.2%`, TTFT `37 ms`, p99 `13.3 ms`) | **426.1** (TTFT `28 ms`, p99 `9.8 ms`) | **`+35.0%`** |
 
+### 4. `TP=2` Prefill Scaling (`2k .. 64k`) & Concurrency (`c = 1 .. 8`, `temp = 1.0`, `48/48` req OK/level)
+
+With **P0.2** (TP2 precomputed `b_einv` inverse routing map), **P0.3** (`0-ULP` GDN `VS2/4` parity & `VS=1` TP2 default), and **P1.3** (last-layer KV-only intermediate prefill):
+
+| Prefill Target | Avg Prompt Tokens | `TP=2` Prefill Median (`tok/s`) | `TP=2` TTFT p50 (`ms`) | | Concurrency | `TP=2` Aggregate (`tok/s`) | Per-Req Decode Median (`tok/s`) | TTFT p50 (`ms`) |
+| ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: |
+| **2,000** | 1,500 | **14,250.7** | 105.4 | | **`c = 1`** | **381.9** | **430.4** | 27.9 |
+| **8,000** | 5,922 | **14,239.3** | 415.3 | | **`c = 2`** | **585.7** | **339.5** | 37.8 |
+| **16,000** | 11,838 | **14,242.8** | 831.2 | | **`c = 4`** | **818.3** | **241.3** | 44.0 |
+| **32,000** | 23,665 | **14,289.0** | 1,656.2 | | **`c = 8`** | **1,022.9** | **170.4** | 72.4 |
+| **64,000** | 46,994 | **14,201.6** | 3,306.9 | | | | | |
+
 ---
 
 ## Kernel, AQL `PassTape` & Runtime Optimizations
@@ -75,7 +87,8 @@ Measured with [BetterBench](https://github.com/GGZ14/BetterBench) `--quick --dec
 1. **Lossless `0-ULP` BF16 WMMA HyperConnections, Tile-0 Injection (`68 -> 64` WGs) & Non-Temporal Prefill Combine (`libr4d/r4d_hc_bf16.hip`):**
    - Upstream Radiance 2.9.0 gated `Form G` (`hc_read_g_down_kernel` + `hc_up_w_kernel`), `Form S`, and `Kernel B3` on `f8 == true` (FP8 weights). Generalized all three to `template <..., bool F8>` using RDNA4 `v_wmma_f32_16x16x16_bf16` with `0 ULP` difference, eliminated unused `.plain.q8/.plain.s8` buffers on rotated HC reads (`plain=0`), folded the 4-row `injw` projection into Tile 0 of `hc_read_g_down_kernel` (`68 -> 64` WGs = 1 wave on 64-CU R9700), added non-temporal `uint4` loads/stores on `h` for prefill combine (`hc_write_body` `rows >= 256` + `hc_up_mix_wide_kernel`), and implemented opt-in `hc_read_gw_fused_kernel` (`RADIANCE_HC_GW_FUSE=1`).
 2. **Specialized `TP=1` MoE, Inverse-Router, GDN `VS=2/4` Anchor-Replay & Direct PLE VRAM Gather:**
-   - **Precomputed Router Inverse Map (`inv`) & Run-Map (`w.emap`):** Extended `router_gemm_topk_scatter_bf16` (`libr4d/r4d_moe.hip`, `libr4d/r4d_moe_sort.h`) and `router_topk_scatter_bf16` (`libgeneric/gen_router.hip`) to emit `inv` (`TP=1`) + compact run-map `w.emap` (`TP=1`, `TP=2`, `TP=4`) directly during top-K routing.
+   - **Precomputed Router Inverse Map (`inv`) & Run-Map (`w.emap`):** Extended `router_gemm_topk_scatter_bf16` (`libr4d/r4d_moe.hip`, `libr4d/r4d_moe_sort.h`) and `router_topk_scatter_bf16` (`libgeneric/gen_router.hip`) to emit `inv` (`TP=1` and `TP=2`) + compact run-map `w.emap` (`TP=1`, `TP=2`, `TP=4`) directly during top-K routing, eliminating LDS slot-table scans and `r4d_ar_gather_inv_kernel` launches in TP2 `ar_gather_hc_write` (`r4d_ar_oneshot_2rank_exact.hip`, `-0.1 ms` `update p50` across 7/8 categories, `100%` chained).
+   - **Last-Layer KV-Only Intermediate Prefill (`arch/qwen4exp_fp8/qwen4exp_fp8.cpp`):** Intermediate prefill chunks (`n_out <= 0`) execute only `qsa.store` + `attn.store_kv` on the final attention layer when no downstream consumer reads the final residual (`+2.5–2.9%` at `64k` on both `TP=1` `9,860 tok/s` and `TP=2` `14,202 tok/s`, bit-exact 10k greedy parity).
    - **Fused Single-Rank Gather + 4-Stream HC Write (`libr4d/r4d_ar_entry.hip`):** Specialized `ar_gather_hc_write_1rank` for `inv=1` and `write_y=0`, with AQL-chain-aware block sizing (`NTHR=128` for `M <= 2`, `NTHR=256` for `M >= 3`).
    - **Cold-Cache-Tuned `TP=1` IQR/W4NL Dispatch & Tight Prefill Grid (`libr4d/r4d_moe_iqr.hip`):** Tuned `TP=1` `launch_form` (`down` `(1,4,1)` across `M=1..8`, `gate_up` `(1,4,1)` for `M=1..6` and `(4,2,1)` for `M=7..8`, `YFAST=2`) and tightened `pack_grid_cap` (`-35% to -44%` empty Gate/Up WGs).
    - **Direct PLE VRAM Gather (`arch/qwen4exp_fp8/rad_block_ple.h`):** When `rad_op_domain(c_, op_gather) == RAD_DOMAIN_DEVICE` (`--ngram-placement ram`/`vram`), `embed_lookup_q` writes directly into VRAM (`b_embd`), eliminating `copy2d_vec16_kernel` (`740 -> 739` chained trunk dispatches, `-21 MiB` PCIe round-trip/chunk).
