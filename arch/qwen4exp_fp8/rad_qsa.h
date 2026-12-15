@@ -314,7 +314,8 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     op_score = rw(b, RAD_OP(b, "qsa_score",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", c.head_dim),
                                 RAD_INT("heads", c.heads), RAD_INT("blocks", c.max_blocks),
-                                RAD_INT("seqs", g.max_seqs), RAD_STR("dtype", g.dtype)),
+                                RAD_INT("seqs", g.max_seqs), RAD_STR("dtype", g.dtype),
+                                RAD_INT("ratio", c.ratio)),
                      RAD_NOWEIGHTS),
                  {w.q, w.nc}, {w.score});
     op_select = rw(b, RAD_OP(b, "qsa_select",
@@ -533,7 +534,8 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
                         brow_slice(w.q, w0, wn, qw), kv_cache(kv_bk, layer),
                         praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
                         praw(wcu, RAD_I32, 2), brows(w.nc, S),
-                        bcol_at(w.score, 0, c.max_blocks, 0, live_w, wn));
+                        bcol_at(w.score, 0, c.max_blocks, 0, live_w, wn),
+                        praw(batch->positions + w0, RAD_I32, wn));
             RAD_ISSUE_N(c_, op_select, wn,
                         bcol_at(w.score, 0, c.max_blocks, 0, live_w, wn),
                         praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
@@ -548,7 +550,8 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
                 brows(w.q, T), kv_cache(kv_bk, layer),
                 praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
                 praw(batch->cu_seqlens, RAD_I32, S + 1), brows(w.nc, S),
-                bcol_at(w.score, 0, c.max_blocks, 0, live, T));
+                bcol_at(w.score, 0, c.max_blocks, 0, live, T),
+                praw(batch->positions, RAD_I32, T));
     RAD_ISSUE_N(c_, op_select, T,
                 bcol_at(w.score, 0, c.max_blocks, 0, live, T),
                 praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),

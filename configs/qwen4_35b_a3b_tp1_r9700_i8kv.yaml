@@ -8,11 +8,10 @@ memory:
 models:
   qwen4-35b-a3b-iq4r:
     # Built via `rad-convert --replace-draft` (or use `qwen4-35b-a3b-iq4r-v4-df2.rad`).
-    # For multi-session / 64k+ serving on 1x R9700 (32 GiB), raise max-model-len to 73728 and max-num-seqs to 8.
     model: /path/to/qwen4-35b-a3b-iq4r-v4-incoai-df2.rad
     tp: 1
-    max-model-len: 32768
-    max-num-seqs: 1
+    max-model-len: 73728          # 32768 for minimal RAM; 73728 fits easily on 32 GiB with i8 KV
+    max-num-seqs: 8               # 1 for dedicated solo stream; 8 for concurrent serving (up to 725+ tok/s agg)
     mm-max-patches: 0
     embedding-placement: vram
     ngram-placement: ram

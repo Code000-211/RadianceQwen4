@@ -2684,17 +2684,6 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     if (beside && beside->fn && r0 == 0 && !sh_router) beside->fn(c_, beside->arg);
     gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
-    /* The shared arm's down projection in front of the routed down GEMM on a step of
-     * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
-     * but the card launches the arm only once every block of the routed GEMM is on it; at a
-     * verify step's forty routed rows that is a few microseconds before that GEMM ends, and the
-     * gather then waits for the arm. In front, the arm is the ordered launch behind the two
-     * quantisers and the routed GEMM starts beside it (it reads nothing the arm writes): the same
-     * start for the routed GEMM, and the arm is done long before it. At one row the routed GEMM
-     * is a quarter of the blocks, the arm behind it is launched in time, and in front it only
-     * delays that GEMM's launch (+0.38% a step), hence the lower bound. The arm's buffers are
-     * excluded from sharing (declare), so the order is free. Qwen3.8-Flash-Next at tp 2 with
-     * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
     const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
     if (sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     if (act_bf16())

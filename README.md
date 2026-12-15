@@ -12,13 +12,13 @@ All standalone benchmarks measured in isolated solo runs (`6×1024`-token Produc
 
 | Metric | `TP=1` Stock | `TP=1` Optimal (`BF16` KV) | **`TP=1` Max (`i8` KV + RadixArk DF2)** | **`TP=1` Ultra (`i8` KV + `incoai` DF2)** | `TP=2` Stock | **`TP=2` Optimal (`i8` KV)** |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Prefill `2,048`** (`tok/s`) | 8,532.5 | 8,294.9 | **10,322.6** (`+21.0%`) | **10,227.6** (Peak **10,418.6**) | 11,763.8 | **11,812.2** (`+0.4%`) |
-| **Prefill `4,096`** (`tok/s`) | 8,374.6 | 8,287.8 | **10,134.2** (QSA **10,345.7**) | **10,092.8** (`+20.5%`) | 12,018.4 | **12,727.0** (`+5.9%`) |
-| **Prefill `8,192`** (`tok/s`) | 7,998.1 | 7,745.2 | **10,116.1** (`+26.5%`) | **9,941.5** (`+24.3%`) | 11,605.0 | **12,323.4** (`+6.2%`) |
-| **Det Decode Median** (`temp=0`, `tok/s`) | 170.68 | 200.76 | **252.61** (`+48.0%`) | **247.28** (`+44.9%`) | 289.53 | 283.44 |
-| **Det Decode Weighted** (`temp=0`, `tok/s`) | 193.65 | 226.38 | **260.66** (`+34.6%`) | **247.22** (`+27.7%`) | 288.42 | **319.06** (`+10.6%`) |
-| **Prod Decode Median** (`temp=1.0`, `tok/s`) | 157.79 | 208.77 | **233.84** (`+48.2%`) | **260.02** (`+64.8%`) | 212.81 | **308.82** (`+45.1%`) |
-| **Prod Decode Weighted** (`temp=1.0`, `tok/s`) | 174.21 | 226.75 | **231.69** (`+33.0%`) | **250.67** (`+43.9%`) | 229.60 | **327.18** (`+42.5%`) |
+| **Prefill `2,048`** (`tok/s`) | 8,532.5 | 8,294.9 | **10,322.6** (`+21.0%`) | **10,130.5** (BB **10,298.6**) | 11,763.8 | **11,812.2** (`+0.4%`) |
+| **Prefill `4,096`** (`tok/s`) | 8,374.6 | 8,287.8 | **10,134.2** (QSA **10,345.7**) | **10,322.3** (`+23.3%`) | 12,018.4 | **12,727.0** (`+5.9%`) |
+| **Prefill `8,192`** (`tok/s`) | 7,998.1 | 7,745.2 | **10,116.1** (`+26.5%`) | **10,206.3** (`+27.6%`) | 11,605.0 | **12,323.4** (`+6.2%`) |
+| **Det Decode Median** (`temp=0`, `tok/s`) | 170.68 | 200.76 | **252.61** (`+48.0%`) | **235.99** (Peak **291.78**) | 289.53 | 283.44 |
+| **Det Decode Weighted** (`temp=0`, `tok/s`) | 193.65 | 226.38 | **260.66** (`+34.6%`) | **249.15** (`+28.7%`) | 288.42 | **319.06** (`+10.6%`) |
+| **Prod Decode Median** (`temp=1.0`, `tok/s`) | 157.79 | 208.77 | **233.84** (`+48.2%`) | **260.51** (`+65.1%`, Peak **295.3**) | 212.81 | **308.82** (`+45.1%`) |
+| **Prod Decode Weighted** (`temp=1.0`, `tok/s`) | 174.21 | 226.75 | **231.69** (`+33.0%`) | **251.00** (`+44.1%`) | 229.60 | **327.18** (`+42.5%`) |
 | **DFlash2 Draft Acceptance** | 0.232 | 0.378 | **0.469** (`0.546` greedy) | **0.423** (`0.511` greedy) | 0.215 | **0.384** |
 
 ---
@@ -42,29 +42,30 @@ End-to-end [BetterBench](https://github.com/GGZ14/BetterBench) (`--quick`, `temp
 | **prose** | **213.32** | **209.08** | 2.24 | `+3.8%` |
 | **All 40 Runs (Unweighted)** | **318.87** | **319.04** | **3.63** | **`+7.1%`** |
 
-### 2. Prefill Scaling (`2k .. 64k`, Cold Prefix Cache) & Concurrency (`c = 1 .. 8`, `48` req/level)
+### 2. Prefill Scaling (`2k .. 64k`, Cold Prefix Cache) & Concurrency (`c = 1 .. 8`, `48/48` req OK/level)
 
 | Prefill Target | Avg Prompt Tokens | Prefill Median (`tok/s`) | Prefill Peak (`tok/s`) | TTFT Median (`ms`) | | Concurrency | Aggregate (`tok/s`) | Per-Req Decode Median (`tok/s`) | TTFT Median (`ms`) |
 | ---: | ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: |
-| **2,000** | 1,526 | **10,227.6** | **10,418.6** | 149.6 | | **`c = 1`** | **282.93** | **300.30** | 36.7 |
-| **8,000** | 5,944 | **9,605.0** | **9,746.9** | 617.0 | | **`c = 2`** | **427.19** | **250.20** | 51.7 |
-| **16,000** | 11,792 | **9,575.8** | **9,710.1** | 1,230.4 | | **`c = 4`** | **561.14** | **167.66** | 63.2 |
-| **32,000** | 23,597 | **9,608.7** | **9,650.5** | 2,457.9 | | **`c = 8`** | **725.54** | **117.12** | 106.9 |
-| **64,000** | 47,067 | **9,562.3** | **9,581.0** | 4,924.9 | | | | | |
+| **2,000** | 1,518 | **10,298.6** | **10,359.0** | 147.0 | | **`c = 1`** | **279.2** | **320.8** | 36.5 |
+| **8,000** | 5,938 | **9,714.9** | **9,915.7** | 610.1 | | **`c = 2`** | **425.9** | **247.9** | 52.0 |
+| **16,000** | 11,790 | **9,629.8** | **9,757.9** | 1,222.9 | | **`c = 4`** | **566.2** | **165.4** | 63.5 |
+| **32,000** | 23,576 | **9,574.2** | **9,699.1** | 2,460.7 | | **`c = 8`** | **712.8** | **111.9** | 108.0 |
+| **64,000** | 47,062 | **9,623.5** | **9,658.6** | 4,888.0 | | | | | |
 
 ---
 
 ## Kernel, AQL `PassTape` & Runtime Optimizations
 
-1. **Lossless `0-ULP` BF16 WMMA HyperConnections (`libr4d/r4d_hc_bf16.hip`, `-1,571 to -1,606 µs/pass` on `TP=2`):**
-   - Upstream Radiance 2.9.0 gated `Form G` (`hc_read_g_down_kernel` + `hc_up_w_kernel`), `Form S`, and `Kernel B3` on `f8 == true` (FP8 weights). Because Qwen4 stores HyperConn projections (`W_down`, `W_up`) in **BF16**, multi-row verify steps fell back to `8×` redundant per-row scalar VALU weight streaming (`2,921.2 µs/pass` on `TP=2` = `32.4%` of trunk time; `3,476.0 µs/pass` on `TP=1`).
-   - Generalized `Form G` (`M=2..8` on `TP=1`, `M=1..8` on `TP=2`), `Form S` (`M=9..16`), and `Kernel B3` (`M=1..16`, `kLr=256/320`) to `template <..., bool F8>` using RDNA4 `v_wmma_f32_16x16x16_bf16` with `0 ULP` difference, and eliminated unused `.plain.q8/.plain.s8` allocations/quantization on rotated HC reads (`plain=0`), cutting `80× hc_read_g_down` to `597.3 µs` (`7.47 µs/call`) and `80× hc_up_w` to `497.4 µs` (`6.22 µs/call`).
-2. **Specialized `TP=1` MoE, Inverse-Router & Fused `ar_gather_hc_write_1rank` (`-1,757.7 µs/pass` = `-16.2%` at `M=4`, `10,862.2 -> 9,104.5 µs`):**
-   - **Precomputed Router Inverse Map (`inv`):** Extended `router_gemm_topk_scatter_bf16` (`libr4d/r4d_moe.hip`, `libr4d/r4d_moe_sort.h`) and `router_topk_scatter_bf16` (`libgeneric/gen_router.hip`, zero-spill `#pragma unroll` `sort_place`) to emit `inv[tok * K + slot] = sorted_pos` directly during top-K routing.
-   - **Fused Single-Rank Gather + 4-Stream HC Write (`libr4d/r4d_ar_entry.hip`):** Specialized `ar_gather_hc_write_1rank` for `inv=1` (eliminating per-WG `sorted[]` scans) and `write_y=0` (skipping dead `y` stores when the next HC read consumes the 4-stream state), with AQL-chain-aware block sizing (`NTHR=128` for `M <= 2`, `NTHR=256` for `M >= 3` to avoid `r4d_chain_done()` atomic contention).
-   - **Cold-Cache-Tuned `TP=1` IQR/W4NL Dispatch & Tight Prefill Grid (`libr4d/r4d_moe_iqr.hip`):** Tuned `TP=1` `launch_form` via `256 MiB`-flushed silicon sweeps (`down 2048×512` switched to `(KW=1, RTB=4, TPW=1)` across `M=1..8`, saving `-6.1 to -7.4 µs/layer` = `-244 to -296 µs/pass`; `gate_up 1024×2048` set to `(1,4,1)` for `M=1..6` and `(4,2,1)` for `M=7..8`; `YFAST=2` run-map enabled across decode widths) and tightened `pack_grid_cap` on prefill (`-35% to -44%` empty Gate/Up workgroups eliminated).
-3. **QSA Exact Remainder Windows, Causal Score Bounds & `64k+` `PassTape` Pointer Invariance (`arch/qwen4exp_fp8/`):**
-   - Eliminated overlapping QSA tail windows in `rad_qsa.h` (sizing the final prefill window to exact `rem` rows instead of re-scoring up to `2,047` already-processed queries) and added causal column bounds to `qsa_score` + `PassTape`-invariant pre-populated pinned window tables (`m.pipe_cu_h`) in `qwen4exp_fp8.cpp` for multi-chunk `64k+` prefills.
+1. **Lossless `0-ULP` BF16 WMMA HyperConnections, Tile-0 Injection (`68 -> 64` WGs) & Non-Temporal Prefill Combine (`libr4d/r4d_hc_bf16.hip`):**
+   - Upstream Radiance 2.9.0 gated `Form G` (`hc_read_g_down_kernel` + `hc_up_w_kernel`), `Form S`, and `Kernel B3` on `f8 == true` (FP8 weights). Generalized all three to `template <..., bool F8>` using RDNA4 `v_wmma_f32_16x16x16_bf16` with `0 ULP` difference, eliminated unused `.plain.q8/.plain.s8` buffers on rotated HC reads (`plain=0`), folded the 4-row `injw` projection into Tile 0 of `hc_read_g_down_kernel` (`68 -> 64` WGs = 1 wave on 64-CU R9700), added non-temporal `uint4` loads/stores on `h` for prefill combine (`hc_write_body` `rows >= 256` + `hc_up_mix_wide_kernel`), and implemented opt-in `hc_read_gw_fused_kernel` (`RADIANCE_HC_GW_FUSE=1`).
+2. **Specialized `TP=1` MoE, Inverse-Router, GDN `VS=2/4` Anchor-Replay & Direct PLE VRAM Gather:**
+   - **Precomputed Router Inverse Map (`inv`) & Run-Map (`w.emap`):** Extended `router_gemm_topk_scatter_bf16` (`libr4d/r4d_moe.hip`, `libr4d/r4d_moe_sort.h`) and `router_topk_scatter_bf16` (`libgeneric/gen_router.hip`) to emit `inv` + compact run-map `w.emap` directly during top-K routing.
+   - **Fused Single-Rank Gather + 4-Stream HC Write (`libr4d/r4d_ar_entry.hip`):** Specialized `ar_gather_hc_write_1rank` for `inv=1` and `write_y=0`, with AQL-chain-aware block sizing (`NTHR=128` for `M <= 2`, `NTHR=256` for `M >= 3`).
+   - **Cold-Cache-Tuned `TP=1` IQR/W4NL Dispatch & Tight Prefill Grid (`libr4d/r4d_moe_iqr.hip`):** Tuned `TP=1` `launch_form` (`down` `(1,4,1)` across `M=1..8`, `gate_up` `(1,4,1)` for `M=1..6` and `(4,2,1)` for `M=7..8`, `YFAST=2`) and tightened `pack_grid_cap` (`-35% to -44%` empty Gate/Up WGs).
+   - **Direct PLE VRAM Gather (`arch/qwen4exp_fp8/rad_block_ple.h`):** When `rad_op_domain(c_, op_gather) == RAD_DOMAIN_DEVICE` (`--ngram-placement ram`/`vram`), `embed_lookup_q` writes directly into VRAM (`b_embd`), eliminating `copy2d_vec16_kernel` (`740 -> 739` chained trunk dispatches, `-21 MiB` PCIe round-trip/chunk).
+   - **GDN `VS=2/4` FP32 Anchor-Replay (`libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip`):** Added race-free shift-marker & bit-identical `NORM=3` epilogue for `VS=2/4` (`0 ULP` verified; default `VS=2` at `N*H <= 16`, `VS=1` at `N*H >= 32`, overridable via `RADIANCE_GDN_VS`).
+3. **QSA Exact Remainder Windows, Causal Score Tile Skip & `64k+` `PassTape` Pointer Invariance (`arch/qwen4exp_fp8/`, `libr4d/r4d_qsa_score_bf16.hip`):**
+   - Eliminated overlapping QSA tail windows in `rad_qsa.h`, added causal early-exit tile skipping (`wb0 >= (max_pos + 1) / ratio`) before query loads in `qsa_score_mx_kernel`, and pre-populated `PassTape`-invariant pinned window tables (`m.pipe_cu_h`) in `qwen4exp_fp8.cpp` for multi-chunk `64k+` prefills (`10,299 -> 9,624 tok/s` across `2k..64k`).
 4. **DFlash2 Block-Diffusion Drafter Chaining (`99.12%` chained), Sliding-Window Prefill Cap, Greedy Host-Wait Bypass & `--replace-draft`:**
    - Added scalar-cache-safe `r4dchain` templates (`r4d_chain_flush_scalar()` at instruction 0) to `libr4d/r4d_gemm_mxfp4a8_gemv.hip` and `head_dim=128` kernels (`996.2 -> 772.3 µs/draft-step`), capped DFlash2 prefill context building to its `512`-token sliding window (`arch/common/rad_block_dflash2.h`), and bypassed `rad_event_sync(depth_ev_)` host stalls on greedy/uncoupled verify batches (`core/engine_draft.cpp`, `lawless=3`).
    - Added `rad-convert --replace-draft` (`tools/rad_add_vision.cpp`, `tools/rad_convert.cpp`) to hot-swap upgraded DFlash2 safetensors drafters (such as [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) quantized with `fwht128` INT8) into an existing `.rad` container while **preserving the target container's 2-bit `u2` `dflash.draft_head.weight` verbatim**.
