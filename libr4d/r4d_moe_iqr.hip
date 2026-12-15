@@ -868,6 +868,31 @@ static inline long long pack_cap(long long T, long long n_expert) {
 static inline long long pack_cap_split(long long T, long long n_expert) {
     return 4 * n_expert + T / (long long)(kRows * kPackTiles) + 2;
 }
+/* Tight launch-grid upper bound on map[0] emitted by moe_iqr_packmap_kernel (no separate dot
+ * remainder entries): at most (split ? 2 : 1) * experts + 1 non-empty runs, each taking
+ * ceil(r_i / rows_per_entry) <= 1 + (r_i - 1) / rows_per_entry entries. */
+static inline long long pack_grid_cap(long long T, long long experts, long long rows_per_entry,
+                                      bool split) {
+    const long long groups = std::min(T, (split ? 2LL : 1LL) * experts + 1);
+    return groups + (T - groups) / rows_per_entry;
+}
+
+struct IqrDecPin {
+    uint32_t kw, rtb, tpw;
+};
+static inline IqrDecPin iqr_dec_pin() {
+    static const IqrDecPin p = []() {
+        IqrDecPin r{0u, 0u, 0u};
+        const char* s = std::getenv("RADIANCE_MOE_IQR_PIN");
+        if (!s || !*s) return r;
+        unsigned kw = 0, rtb = 0, tpw = 1;
+        if (std::sscanf(s, "%u,%u,%u", &kw, &rtb, &tpw) >= 2) {
+            r.kw = kw; r.rtb = rtb; r.tpw = tpw ? tpw : 1u;
+        }
+        return r;
+    }();
+    return p;
+}
 
 template <class F>
 int launch_form(const Launch& g, RadStream stream) {
@@ -876,18 +901,24 @@ int launch_form(const Launch& g, RadStream stream) {
     auto make_grid = [&](uint32_t ny) -> dim3 {
         return yfast ? dim3(ny, g.gx) : dim3(g.gx, ny);
     };
-#define R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, ch_, pairs_)                                     \
-    rc = R4D_EMIT(stream, (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, ch_, false, pairs_>),    \
+#define R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, ch_, pk_, pairs_)                                \
+    rc = R4D_EMIT(stream, (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, ch_, pk_, pairs_>),      \
                   make_grid(g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,   \
                   g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map,   \
                   g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, \
                   g.run_tiles, g.inv_ft)
 #define R4D_MOEIQR_GO(kw_, rtb_, map_, nt_, tpw_)                                                 \
-    do { if (g.chain) R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, r4dchain, false);                  \
-         else         R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, R4dUnchained, false); } while (0)
+    do { if (g.chain) R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, r4dchain, false, false);           \
+         else         R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, R4dUnchained, false, false); } while (0)
+#define R4D_MOEIQR_GOPK(kw_, rtb_, tpw_)                                                          \
+    do { if (g.chain) R4D_MOEIQR_E(kw_, rtb_, true, 1u, tpw_, r4dchain, true, false);             \
+         else         R4D_MOEIQR_E(kw_, rtb_, true, 1u, tpw_, R4dUnchained, true, false); } while (0)
+#define R4D_MOEIQR_DEC(kw_, rtb_, tpw_)                                                           \
+    do { if (g.map && g.dec_map && g.packed) R4D_MOEIQR_GOPK(kw_, rtb_, tpw_);                    \
+         else                                R4D_MOEIQR_GO(kw_, rtb_, false, 1u, tpw_); } while (0)
 #define R4D_MOEIQR_PAIRS(kw_, rtb_)                                                               \
-    do { if (g.chain) R4D_MOEIQR_E(kw_, rtb_, false, 1u, 1u, r4dchain, true);                     \
-         else         R4D_MOEIQR_E(kw_, rtb_, false, 1u, 1u, R4dUnchained, true); } while (0)
+    do { if (g.chain) R4D_MOEIQR_E(kw_, rtb_, false, 1u, 1u, r4dchain, false, true);              \
+         else         R4D_MOEIQR_E(kw_, rtb_, false, 1u, 1u, R4dUnchained, false, true); } while (0)
     /* The run map's grid (prefill): a wave a weight tile down all of its K, four tiles a block,
      * kMapTiles token tiles a decode. The decode grid: a wave a tile and a block four, except that
      * a wide K (eight 128-K blocks and up) under kOneWaveMinRows routed rows is shared between
@@ -898,21 +929,35 @@ int launch_form(const Launch& g, RadStream stream) {
      * WMMA tile. The int8 dots of a 128-K block agree; the float accumulation across blocks, and
      * the tile's reduction, do not. That step uses the one-token accumulation instead (KW=4,
      * dot_run a pair of rows at a time). The one-token launch below is unchanged. */
-    /* Keep KW=4 on wide-K single-stream decode/verify (n_expert<=256, T<=96; 512-expert N>=512
-     * switches to KW=1 once grid fills 64 CUs). */
+    /* Empirical RDNA4 (gfx1201, 64 CUs, 256 MiB cold-cache) dispatch rules:
+     * - TP1 Qwen4 gate_up (E<=256, N>=1024, nkb>=16): (1,4,1) wins across M=1..6 (T=8..48: 128..768
+     *   WGs of 4 waves with zero LDS split-K barrier/reduction overhead), while (4,2,1) wins at
+     *   M=7..8 (T=56..64: 135.7/150.8 us).
+     * - Narrower N (e.g. TP2 E<=256, N=512): keep KW=4 across T<=96 so 64 CUs stay full.
+     * - Narrow-K down (E<=256, N=2048, nkb=4): keep TPW=1 (1,4,1, 32 col blocks) across T<=64
+     *   instead of TPW=2 (1,4,2, 16 col blocks), saving 6.1-7.4 us/layer (-244 to -296 us/pass). */
+    const bool rtb4 = (g.N % 64u) == 0u;
+    const bool tp1_wide_gu = (g.n_expert <= 256u && g.N >= 1024u && g.nkb >= 16u && rtb4);
     const uint32_t wide_k_blks = (g.n_expert <= 256u && g.T <= 96u) ? (kOneWaveMinRows * 39u)
                                : (g.n_expert >= 512u && g.N >= 512u) ? (kOneWaveMinRows * 16u)
                                : (kOneWaveMinRows * 12u);
     const uint32_t ny_kw1 = g.N / 64u;
-    const bool wide_k = g.nkb >= 8u &&
-                        ((ny_kw1 > 0u ? (uint64_t)g.T * ny_kw1 < (uint64_t)wide_k_blks
-                                      : g.T < kOneWaveMinRows) ||
-                         (g.N / 16u) % 4u);
+    const bool wide_k = tp1_wide_gu
+                      ? (g.T > 48u && g.T <= 64u)
+                      : (g.nkb >= 8u &&
+                         ((ny_kw1 > 0u ? (uint64_t)g.T * ny_kw1 < (uint64_t)wide_k_blks
+                                       : g.T < kOneWaveMinRows) ||
+                          (g.N / 16u) % 4u));
     const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
+                     !(g.n_expert <= 256u && g.T <= 64u) &&
                      g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
     const bool dot_wide = g.dot_wide && !g.map && g.nkb >= 8u && g.T >= kOneWaveMinRows;
     const bool rtb2 = (g.N % 32u) == 0u;
-    if (g.map && g.packed) {
+    const bool rtb4_tpw2 = (g.N % 128u) == 0u;
+    const IqrDecPin dpin = iqr_dec_pin();
+    const bool use_dec_pk = (!g.map || (g.dec_map && g.packed)) && !dot_wide;
+    const bool mid_k2 = !tp1_wide_gu && g.nkb >= 8u && !wide_k && g.n_expert <= 256u && g.T <= 72u && rtb2;
+    if (g.map && g.packed && !g.dec_map) {
         /* the packed map's grid, the forms built with it (see moe_iqr_launch) */
         rc = R4D_NO(RAD_E_UNSUPPORTED);
         if constexpr (pack_map_form(F::B, F::L)) {
@@ -926,18 +971,31 @@ int launch_form(const Launch& g, RadStream stream) {
             else                     R4D_MOEIQR_PK(kPackTiles);
 #undef R4D_MOEIQR_PK
         }
-    } else if (g.map && g.dec_map) {
-        if (g.nkb < 8u && (g.N % 128u) == 0u) R4D_MOEIQR_GO(1u, 4u, true, 1u, 2u);
-        else                                  R4D_MOEIQR_GO(1u, 4u, true, 1u, 1u);
+    } else if (g.map && g.dec_map && !g.packed) {
+        if (g.nkb < 8u && rtb4_tpw2) R4D_MOEIQR_GO(1u, 4u, true, 1u, 2u);
+        else                         R4D_MOEIQR_GO(1u, 4u, true, 1u, 1u);
+    } else if (g.map && !g.dec_map) {
+        R4D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
+    } else if (use_dec_pk && dpin.kw != 0u) {
+        if      (dpin.kw == 4u && dpin.rtb == 2u && rtb2)                  R4D_MOEIQR_DEC(4u, 2u, 1u);
+        else if (dpin.kw == 4u && dpin.rtb == 1u)                          R4D_MOEIQR_DEC(4u, 1u, 1u);
+        else if (dpin.kw == 2u && dpin.rtb == 2u && rtb2)                  R4D_MOEIQR_DEC(2u, 2u, 1u);
+        else if (dpin.kw == 2u && dpin.rtb == 4u && rtb4)                  R4D_MOEIQR_DEC(2u, 4u, 1u);
+        else if (dpin.kw == 1u && dpin.rtb == 2u && rtb2)                  R4D_MOEIQR_DEC(1u, 2u, 1u);
+        else if (dpin.kw == 1u && dpin.rtb == 4u && dpin.tpw == 2u && rtb4_tpw2) R4D_MOEIQR_DEC(1u, 4u, 2u);
+        else if (dpin.kw == 1u && dpin.rtb == 4u && rtb4)                  R4D_MOEIQR_DEC(1u, 4u, 1u);
+        else rc = R4D_NO(RAD_E_UNSUPPORTED);
     }
-    else if (g.map)                R4D_MOEIQR_GO(1u, 4u, true, kMapTiles, 1u);
     else if (dot_wide && rtb2)     R4D_MOEIQR_PAIRS(4u, 2u);
     else if (dot_wide)             R4D_MOEIQR_PAIRS(4u, 1u);
-    else if (wide_k && rtb2)       R4D_MOEIQR_GO(4u, 2u, false, 1u, 1u);
-    else if (wide_k)               R4D_MOEIQR_GO(4u, 1u, false, 1u, 1u);
-    else if (!two)                 R4D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
-    else                           R4D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
+    else if (wide_k && rtb2)       R4D_MOEIQR_DEC(4u, 2u, 1u);
+    else if (wide_k)               R4D_MOEIQR_DEC(4u, 1u, 1u);
+    else if (mid_k2)               R4D_MOEIQR_DEC(2u, 2u, 1u);
+    else if (!two)                 R4D_MOEIQR_DEC(1u, 4u, 1u);
+    else                           R4D_MOEIQR_DEC(1u, 4u, 2u);
 #undef R4D_MOEIQR_PAIRS
+#undef R4D_MOEIQR_DEC
+#undef R4D_MOEIQR_GOPK
 #undef R4D_MOEIQR_GO
 #undef R4D_MOEIQR_E
     return rc;
@@ -1062,12 +1120,27 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
              (uint32_t)parts << 8;
 
     /* Compact 16-row run map inside the decode band: precomputing the live run list once cuts
-     * per-block find_run overhead on batched decode and 512-expert top_k>=16 verify steps. */
+     * per-block find_run overhead on batched decode and 512-expert top_k>=16 verify steps, or
+     * zero-launch when precomputed in router_gemm_topk_scatter (`split` passed as RAD_U32 map). */
+    static const bool ext_map_allow = []() {
+        const char* s = std::getenv("RADIANCE_MOE_IQR_EXTMAP");
+        return !s || s[0] != '0';
+    }();
     const long long dec_map_min = (n_expert >= 512 && top_k >= 16) ? 64 : 240;
     if (band) {
         g.dot_wide = r4d_geti_or(a, "dot_wide", 0) != 0;
+        const bool ext_map = ext_map_allow && !g.dot_wide && split && split->data &&
+                             split->dtype == RAD_U32 && r4d_contig(split) && r4d_numel(split) >= 3;
         const long long dcap = r4d_moe_blockmap_cap(T, n_expert, kRows);
-        if (!g.dot_wide && dec_map_min > 0 && T >= dec_map_min && (N / 16) % 4 == 0 &&
+        if (ext_map) {
+            g.map = (uint32_t*)split->data;
+            g.dec_map = true;
+            g.packed = true;
+            const long long mcap = (r4d_numel(split) - 1) / 2;
+            g.gx = (uint32_t)std::min(mcap, pack_grid_cap(T, n_expert, (long long)kRows, false));
+            g.mode |= 64u;
+            g.chain = r4d_geti_or(a, "chain", 0) != 0;
+        } else if (!g.dot_wide && dec_map_min > 0 && T >= dec_map_min && (N / 16) % 4 == 0 &&
             a->scratch && a->scratch_bytes >= r4d_moe_blockmap_bytes(dcap)) {
             g.map = (uint32_t*)a->scratch;
             g.chain = r4d_geti_or(a, "chain", 0) != 0;
@@ -1119,19 +1192,25 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                                        (uint32_t)cap, g.map);
         }
         if (rc != RAD_OK) return rc;
-        g.gx = (uint32_t)cap;
+        const long long grid_cap = g.packed
+            ? std::min(cap, pack_grid_cap(T, n_expert, (long long)(kRows * g.pack_tiles), split_on))
+            : cap;
+        g.gx = (uint32_t)grid_cap;
     }
     /* Y-fastest dispatch (all N-tiles of one expert run together on adjacent CUs, keeping each
      * expert's 64-512 KiB activation slice hot in L2 instead of re-reading X across all
-     * experts per N-tile; bit-identical). RADIANCE_MOE_IQR_YFAST: 0=off, 1=prefill map (default),
-     * 2=prefill+all decode, 3=prefill+dec_map only. */
+     * experts per N-tile; bit-identical). RADIANCE_MOE_IQR_YFAST: 0=off, 1=prefill map,
+     * 2=prefill+all decode, 3=prefill+dec_map only; -1 (auto default) enables decode Y-fast on
+     * <=256-expert TP1/TP2 verify and dec_map steps. */
     static const int yfast_mode = []() {
         const char* s = std::getenv("RADIANCE_MOE_IQR_YFAST");
-        if (!s || !*s) return 1;
+        if (!s || !*s) return -1;
         return std::atoi(s);
     }();
-    if (g.gx <= 65535u &&
-        ((yfast_mode == 1 && !band) || yfast_mode == 2 || (yfast_mode == 3 && (!band || g.dec_map))))
+    const bool yfast_on = yfast_mode < 0
+        ? (!band || g.dec_map || (n_expert <= 256 && T >= 24))
+        : ((yfast_mode == 1 && !band) || yfast_mode == 2 || (yfast_mode == 3 && (!band || g.dec_map)));
+    if (g.gx <= 65535u && yfast_on)
         g.mode |= 32u;
 
     int rc = R4D_NO(RAD_E_DTYPE);

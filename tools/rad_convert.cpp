@@ -62,6 +62,10 @@ int rad_add_vision(const std::string& base_path, const std::string& input,
                          const std::string& config_dir, const std::string& out,
                          const std::string& home, const std::vector<std::string>& hierarchy,
                          bool plan_only);
+int rad_replace_draft(const std::string& base_path, const std::string& draft_dir,
+                      const std::string& recipe_file, const std::string& out,
+                      const std::string& home, const std::vector<std::string>& hierarchy,
+                      bool plan_only);
 int clef_metadata(const std::string& in, const std::string& config_dir, const Checkpoint& ck,
                   MetaOwn& meta);
 int readout_metadata(const std::string& in, const std::string& config_dir, Checkpoint& ck,
@@ -382,7 +386,7 @@ int main(int argc, char** argv) {
     bool     verbose = false, plan_only = false, list_quant = false;
     int      resume_mode = 0;        /* --resume / --no-resume; 0 = by the journal's presence */
     int64_t  checkpoint_at = -1;     /* --checkpoint-at N: keep the files after N large weights */
-    std::string reuse_path, changed_path, vision_base, sources_path, dump_spec, dump_out;
+    std::string reuse_path, changed_path, vision_base, replace_draft_base, sources_path, dump_spec, dump_out;
     std::vector<std::string> reuse_more;   /* --reuse given again: more containers to copy from */
     std::vector<std::string> defer;        /* --defer: globs of the weights this run leaves out */
     std::vector<std::string> replace;      /* --replace: globs --in-place may rewrite */
@@ -444,6 +448,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
             vision_base = path;
+        }
+        else if (a == "--replace-draft") {
+            const char* path = next("--replace-draft");
+            if (!*path || !replace_draft_base.empty()) {
+                RAD_ERR("--replace-draft takes one nonempty base container path");
+                return 2;
+            }
+            replace_draft_base = path;
         }
         else if (a == "--plan-only") plan_only = true;
         else if (a == "--resume")    resume_mode = 1;
@@ -525,6 +537,17 @@ int main(int argc, char** argv) {
         const int rc = rad_add_vision(vision_base, in, config_dir, out, home, hierarchy,
                                              plan_only);
         if (rc < 0) RAD_ERR("--add-vision: %s", rad_strerror(rc));
+        return rc < 0 ? 1 : 0;
+    }
+    if (!replace_draft_base.empty()) {
+        if (in.empty() || out.empty() || recipe_files.size() > 1) {
+            RAD_ERR("--replace-draft needs <draft_dir>, -o <out.rad>, and at most one --recipe");
+            return 2;
+        }
+        const std::string rfile = recipe_files.empty() ? std::string() : recipe_files[0];
+        const int rc = rad_replace_draft(replace_draft_base, in, rfile, out, home, hierarchy,
+                                         plan_only);
+        if (rc < 0) RAD_ERR("--replace-draft: %s", rad_strerror(rc));
         return rc < 0 ? 1 : 0;
     }
 

@@ -4697,9 +4697,11 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
     block_.clear();
     block_len_ = 0;
     block_depth_ = 0;
+    block_win_ = 0;
     if (block < 2 || depth <= 0 || depth > block || !out || max <= 0) return 0;
     block_len_   = (int32_t)block;
     block_depth_ = (int32_t)depth;
+    block_win_   = window > 0 ? (int32_t)window : 0;
     block_mask_.assign((size_t)(block - 1), mask);
 
     /* Not the drafter's declared `depth`: whether the draft policy wants any tokens this step
@@ -4864,6 +4866,22 @@ void Scheduler::retire_ckpt_slot(int32_t slot) {
 const RadBatch* Scheduler::block_context(int step) {
     std::lock_guard<std::mutex> lk(mu_);
     if (block_.empty()) return nullptr;
+
+    /* On long multi-chunk prefills without --checkpoint-draft-window, any mid-prompt chunk whose
+     * end lies more than (window + 64) tokens before the prompt's end will have 100% of its
+     * drafter KV pages recycled by trim_window before the sequence ever drafts. */
+    if (!cfg_.checkpoint_draft_window && block_win_ > 0) {
+        bool all_evicted = true;
+        for (const BlockSeq& d : block_) {
+            if (d.mirror) continue;
+            const Request* rq = block_req(d);
+            if (!rq || d.can_draft) { all_evicted = false; break; }
+            const int64_t end_pos = (int64_t)d.ctx_len + d.n_tokens;
+            const int64_t rem = (int64_t)rq->prompt.size() - end_pos;
+            if (rem < (int64_t)block_win_ + 64) { all_evicted = false; break; }
+        }
+        if (all_evicted) return nullptr;
+    }
 
     init_draft_plan(block_plan_, /*draft_pass=*/-1, /*tok_shift=*/0, /*n_spec=*/0, block_.size());
 

@@ -521,21 +521,26 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
                               "its window bounds (RadBuildCtx::max_mixed_tok)");
             return;
         }
-        for (int64_t w0 = 0;;) {
-            RAD_ISSUE_N(c_, op_score, PR,
-                        brow_slice(w.q, w0, PR, qw), kv_cache(kv_bk, layer),
+        for (int64_t w0 = 0; w0 < T; w0 += PR) {
+            const int64_t wn = T - w0 < PR ? T - w0 : PR;
+            const int32_t* wcu = wn == PR ? win_cu : (win_cu + 3);
+            const int64_t reach_w =
+                (int64_t)batch->max_ctx_len + w0 + wn + batch->n_spec + c.ratio;
+            int64_t live_w = reach_w / c.ratio + 1;
+            if (live_w > live) live_w = live;
+            if (live_w < 1) live_w = 1;
+            RAD_ISSUE_N(c_, op_score, wn,
+                        brow_slice(w.q, w0, wn, qw), kv_cache(kv_bk, layer),
                         praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
-                        praw(win_cu, RAD_I32, 2), brows(w.nc, S),
-                        bcol_at(w.score, 0, c.max_blocks, 0, live, PR));
-            RAD_ISSUE_N(c_, op_select, PR,
-                        bcol_at(w.score, 0, c.max_blocks, 0, live, PR),
+                        praw(wcu, RAD_I32, 2), brows(w.nc, S),
+                        bcol_at(w.score, 0, c.max_blocks, 0, live_w, wn));
+            RAD_ISSUE_N(c_, op_select, wn,
+                        bcol_at(w.score, 0, c.max_blocks, 0, live_w, wn),
                         praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
-                        brows(w.nc, S), praw(batch->positions + w0, RAD_I32, PR),
-                        praw(win_cu, RAD_I32, 2),
-                        brow_slice(w.sel, w0, PR, c.topk + 1), brow_slice(w.nsel, w0, PR, 1),
-                        brow_slice(w.sequ, w0, PR, 1));
-            if (w0 + PR >= T) break;
-            w0 = w0 + PR + PR <= T ? w0 + PR : T - PR;
+                        brows(w.nc, S), praw(batch->positions + w0, RAD_I32, wn),
+                        praw(wcu, RAD_I32, 2),
+                        brow_slice(w.sel, w0, wn, c.topk + 1), brow_slice(w.nsel, w0, wn, 1),
+                        brow_slice(w.sequ, w0, wn, 1));
         }
         return;
     }

@@ -915,7 +915,7 @@ extern "C" int gen_shape_router_topk_scatter(const RadParam* p, int n_p, int ope
         return RAD_E_UNSUPPORTED;
     const uint32_t D = DT("dtype");
     GEN_RET(opd(D, M, ne), opd(kI32, M, k), opd(D, M, k), opd(kI32, M * k), opd(kI32, nl + 1),
-            opd(kI32, nl));
+            opd(kI32, nl), opd_none());
 }
 
 extern "C" int gen_shape_scale(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

@@ -67,7 +67,7 @@ __device__ __forceinline__ uint4 ag1_hc_update_u4(uint4 hv, float gc, const floa
     return make_uint4(ou[0], ou[1], ou[2], ou[3]);
 }
 
-template <uint32_t NTHR, bool F32, uint32_t TOPK, bool HC4>
+template <uint32_t NTHR, bool F32, uint32_t TOPK, bool HC4, bool WRITE_Y = true>
 __device__ __forceinline__ void ag1_gather_hc_write_body(
     const uint16_t* __restrict__ ye, const void* __restrict__ ew,
     const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
@@ -82,6 +82,92 @@ __device__ __forceinline__ void ag1_gather_hc_write_body(
     if (t >= M) return;
     const uint32_t tid = threadIdx.x;
     const uint32_t k = TOPK ? TOPK : top_k;
+
+    /* Fast zero-LDS, zero-barrier path when `inv` is precomputed and TOPK is known at compile time:
+     * all routing indices, weights, and HC gains for token `t` are wave-uniform (served from K$). */
+    if constexpr (TOPK != 0) {
+        if (!sorted) {
+            int32_t r_i[TOPK];
+            float   r_w[TOPK];
+#pragma unroll
+            for (uint32_t j = 0; j < TOPK; ++j) {
+                r_i[j] = inv[t * TOPK + j];
+                r_w[j] = ag1_weight<F32>(ew, (size_t)t * ew_ld + j);
+            }
+            float r_g[8];
+            if constexpr (HC4) {
+#pragma unroll
+                for (int s = 0; s < 4; ++s) r_g[s] = bf2f(inj[(size_t)t * irow + (size_t)s]);
+            } else {
+                for (uint32_t s = 0; s < hc; ++s) r_g[s] = bf2f(inj[(size_t)t * irow + s]);
+            }
+            float gate = 0.0f;
+            if (sh) {
+                const float v0 = bf16_to_f32(sg[(size_t)t * sg_ld]);
+                gate = sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+            }
+            const uint32_t ng = n / kAg1Cols;
+            for (uint32_t g = blockIdx.y * NTHR + tid; g < ng; g += NTHR * gridDim.y) {
+                const uint32_t c = g * kAg1Cols;
+                float acc[kAg1Cols];
+#pragma unroll
+                for (uint32_t q = 0; q < kAg1Cols; ++q) acc[q] = 0.0f;
+                uint4 hv4[4];
+                if constexpr (HC4) {
+#pragma unroll
+                    for (int s = 0; s < 4; ++s)
+                        hv4[s] = *(const uint4*)(h + (size_t)t * hrow + (size_t)s * n + c);
+                }
+                uint4 yv[TOPK];
+#pragma unroll
+                for (uint32_t j = 0; j < TOPK; ++j) {
+                    yv[j] = make_uint4(0, 0, 0, 0);
+                    if (r_i[j] >= 0) yv[j] = *(const uint4*)(ye + (size_t)r_i[j] * ye_ld + c);
+                }
+                const uint4 shv = sh ? *(const uint4*)(sh + (size_t)t * sh_ld + c) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+                for (uint32_t j = 0; j < TOPK; ++j) {
+                    if (r_i[j] >= 0) {
+                        const uint32_t d[4] = { yv[j].x, yv[j].y, yv[j].z, yv[j].w };
+#pragma unroll
+                        for (uint32_t q = 0; q < 4; ++q) {
+                            acc[2 * q]     = ag1_mac<F32>(r_w[j], bf16_to_f32((uint16_t)(d[q] & 0xFFFFu)), acc[2 * q]);
+                            acc[2 * q + 1] = ag1_mac<F32>(r_w[j], bf16_to_f32((uint16_t)(d[q] >> 16)),     acc[2 * q + 1]);
+                        }
+                    }
+                }
+                const uint32_t sv[4] = { shv.x, shv.y, shv.z, shv.w };
+                uint32_t o[4];
+                float vf[8];
+#pragma unroll
+                for (uint32_t q = 0; q < 4; ++q) {
+                    uint16_t lo = f32_to_bf16(acc[2 * q]), hi = f32_to_bf16(acc[2 * q + 1]);
+                    if (sh) {
+                        const uint16_t plo = f32_to_bf16(bf16_to_f32((uint16_t)(sv[q] & 0xFFFFu)) * gate);
+                        const uint16_t phi = f32_to_bf16(bf16_to_f32((uint16_t)(sv[q] >> 16))     * gate);
+                        lo = f32_to_bf16(bf16_to_f32(plo) + bf16_to_f32(lo));
+                        hi = f32_to_bf16(bf16_to_f32(phi) + bf16_to_f32(hi));
+                    }
+                    o[q] = (uint32_t)lo | ((uint32_t)hi << 16);
+                    vf[2 * q]     = bf2f(lo);
+                    vf[2 * q + 1] = bf2f(hi);
+                }
+                if constexpr (WRITE_Y)
+                    *(uint4*)(y + (size_t)t * n + c) = make_uint4(o[0], o[1], o[2], o[3]);
+                if constexpr (HC4) {
+#pragma unroll
+                    for (int s = 0; s < 4; ++s)
+                        *(uint4*)(h + (size_t)t * hrow + (size_t)s * n + c) = ag1_hc_update_u4(hv4[s], r_g[s], vf);
+                } else {
+                    for (uint32_t s = 0; s < hc; ++s) {
+                        uint4* hp = (uint4*)(h + (size_t)t * hrow + (size_t)s * n + c);
+                        *hp = ag1_hc_update_u4(*hp, r_g[s], vf);
+                    }
+                }
+            }
+            return;
+        }
+    }
 
     if (tid < hc) s_g[tid] = bf2f(inj[(size_t)t * irow + tid]);
     if (tid == 0) {
@@ -165,7 +251,8 @@ __device__ __forceinline__ void ag1_gather_hc_write_body(
                 vf[2 * q]     = bf2f(lo);
                 vf[2 * q + 1] = bf2f(hi);
             }
-            *(uint4*)(y + (size_t)t * n + c) = make_uint4(o[0], o[1], o[2], o[3]);
+            if constexpr (WRITE_Y)
+                *(uint4*)(y + (size_t)t * n + c) = make_uint4(o[0], o[1], o[2], o[3]);
             if constexpr (HC4) {
 #pragma unroll
                 for (int s = 0; s < 4; ++s)
@@ -206,7 +293,8 @@ __device__ __forceinline__ void ag1_gather_hc_write_body(
                 vf[2 * q]     = bf2f(lo);
                 vf[2 * q + 1] = bf2f(hi);
             }
-            *(uint4*)(y + (size_t)t * n + c) = make_uint4(o[0], o[1], o[2], o[3]);
+            if constexpr (WRITE_Y)
+                *(uint4*)(y + (size_t)t * n + c) = make_uint4(o[0], o[1], o[2], o[3]);
             for (uint32_t s = 0; s < hc; ++s) {
                 uint4* hp = (uint4*)(h + (size_t)t * hrow + (size_t)s * n + c);
                 *hp = ag1_hc_update_u4(*hp, s_g[s], vf);
@@ -215,7 +303,7 @@ __device__ __forceinline__ void ag1_gather_hc_write_body(
     }
 }
 
-template <uint32_t NTHR, bool F32, uint32_t TOPK, bool HC4, class CH>
+template <uint32_t NTHR, bool F32, uint32_t TOPK, bool HC4, bool WRITE_Y, class CH>
 __global__ __launch_bounds__(NTHR) void ag1_gather_hc_write_kernel(
     const uint16_t* __restrict__ ye, const void* __restrict__ ew,
     const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
@@ -230,14 +318,14 @@ __global__ __launch_bounds__(NTHR) void ag1_gather_hc_write_kernel(
     __shared__ float   s_g[8];
     __shared__ float   s_gate;
     if (CH::on) r4d_chain_wait();
-    ag1_gather_hc_write_body<NTHR, F32, TOPK, HC4>(
+    ag1_gather_hc_write_body<NTHR, F32, TOPK, HC4, WRITE_Y>(
         ye, ew, inv, y, inj, h, M, n, hc, top_k, ye_ld, ew_ld, irow, hrow,
         sorted, T, sh, sg, sh_ld, sg_ld, sig, s_i, s_w, s_g, &s_gate);
     if (CH::on) r4d_chain_done();
 }
 
 /* Prefill form: 1 wave per token, 16 bytes (8 bf16 columns) per lane, no LDS required. */
-template <uint32_t NW, bool F32, bool HC4>
+template <uint32_t NW, bool F32, bool HC4, bool WRITE_Y = true>
 __global__ __launch_bounds__(NW * kWave) void ag1_wide_gather_hc_write_kernel(
     const uint16_t* __restrict__ ye, const void* __restrict__ ew,
     const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
@@ -330,7 +418,8 @@ __global__ __launch_bounds__(NW * kWave) void ag1_wide_gather_hc_write_kernel(
         vf[2 * q]     = bf2f(lo);
         vf[2 * q + 1] = bf2f(hi);
     }
-    *(uint4*)(y + (size_t)t * n + c) = make_uint4(o[0], o[1], o[2], o[3]);
+    if constexpr (WRITE_Y)
+        *(uint4*)(y + (size_t)t * n + c) = make_uint4(o[0], o[1], o[2], o[3]);
     if constexpr (HC4) {
 #pragma unroll
         for (int s = 0; s < 4; ++s)
@@ -400,25 +489,30 @@ extern "C" int r4d_rad_ar_gather_hc_write_1rank(const RadArgs* a, RadStream s) {
         else if (act && std::strcmp(act, "none")) return R4D_NO(RAD_E_UNSUPPORTED);
     }
 
-    const bool small = T <= (long long)kAg1SelfT;
-    int32_t* inv = nullptr;
+    const bool inv_in  = r4d_geti_or(a, "inv", 0) != 0;
+    const bool write_y = r4d_geti_or(a, "write_y", 1) != 0;
+    const bool small   = T <= (long long)kAg1SelfT;
+    const int32_t* inv = inv_in ? (const int32_t*)so->data : nullptr;
     if (!small) {
-        const int64_t need = T * (int64_t)sizeof(int32_t);
-        if (!a->scratch || a->scratch_bytes < need) return R4D_NO(RAD_E_SCRATCH);
-        inv = (int32_t*)a->scratch;
-        const unsigned blocks = (unsigned)((T + 255) / 256);
-        int rc_i = R4D_EMIT(s, ag1_inv_clear_kernel, dim3(blocks), dim3(256), 0, inv, (uint32_t)T);
-        if (rc_i != RAD_OK) return rc_i;
-        rc_i = R4D_EMIT(s, ag1_inv_scatter_kernel, dim3(blocks), dim3(256), 0,
-                        (const int32_t*)so->data, inv, (uint32_t)T);
-        if (rc_i != RAD_OK) return rc_i;
+        if (!inv_in) {
+            const int64_t need = T * (int64_t)sizeof(int32_t);
+            if (!a->scratch || a->scratch_bytes < need) return R4D_NO(RAD_E_SCRATCH);
+            int32_t* inv_s = (int32_t*)a->scratch;
+            const unsigned blocks = (unsigned)((T + 255) / 256);
+            int rc_i = R4D_EMIT(s, ag1_inv_clear_kernel, dim3(blocks), dim3(256), 0, inv_s, (uint32_t)T);
+            if (rc_i != RAD_OK) return rc_i;
+            rc_i = R4D_EMIT(s, ag1_inv_scatter_kernel, dim3(blocks), dim3(256), 0,
+                            (const int32_t*)so->data, inv_s, (uint32_t)T);
+            if (rc_i != RAD_OK) return rc_i;
+            inv = inv_s;
+        }
 
-        if (top_k <= (long long)kAg1WideSlots) {
+        if (!inv_in && top_k <= (long long)kAg1WideSlots) {
             constexpr uint32_t NW = 8;
             const unsigned gw = (unsigned)((n + kWave * kAg1Cols - 1) / (kWave * kAg1Cols));
             const dim3 grid((unsigned)((M + NW - 1) / NW), gw), blk(NW * kWave);
-#define R4D_AG1W(F32_, HC4_)                                                                     \
-            R4D_EMIT(s, (ag1_wide_gather_hc_write_kernel<NW, F32_, HC4_>), grid, blk, 0,         \
+#define R4D_AG1W(F32_, HC4_, WY_)                                                                \
+            R4D_EMIT(s, (ag1_wide_gather_hc_write_kernel<NW, F32_, HC4_, WY_>), grid, blk, 0,    \
                      (const uint16_t*)ye->data, (const void*)ew->data, inv,                      \
                      (uint16_t*)y->data, (const uint16_t*)inj->data, (uint16_t*)h->data,         \
                      (uint32_t)M, (uint32_t)n, (uint32_t)hc, (uint32_t)top_k,                    \
@@ -426,27 +520,39 @@ extern "C" int r4d_rad_ar_gather_hc_write_1rank(const RadArgs* a, RadStream s) {
                      sh ? (const uint16_t*)sh->data : nullptr,                                   \
                      sh ? (const uint16_t*)sg->data : nullptr,                                   \
                      (uint32_t)sh_ld, (uint32_t)sg_ld, sig)
-            if (ew->dtype == RAD_F32) return hc == 4 ? R4D_AG1W(true, true)  : R4D_AG1W(true, false);
-            else                      return hc == 4 ? R4D_AG1W(false, true) : R4D_AG1W(false, false);
+#define R4D_AG1W_WY(F32_, HC4_) (write_y ? R4D_AG1W(F32_, HC4_, true) : R4D_AG1W(F32_, HC4_, false))
+            if (ew->dtype == RAD_F32) return hc == 4 ? R4D_AG1W_WY(true, true)  : R4D_AG1W_WY(true, false);
+            else                      return hc == 4 ? R4D_AG1W_WY(false, true) : R4D_AG1W_WY(false, false);
+#undef R4D_AG1W_WY
 #undef R4D_AG1W
         }
     }
 
-    const unsigned gy = (unsigned)((n + 256 * kAg1Cols - 1) / (256 * kAg1Cols));
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && small && M <= 64;
-#define R4D_AG1(F32_, TK_, HC4_, CH_)                                                            \
-    R4D_EMIT(s, (ag1_gather_hc_write_kernel<256, F32_, TK_, HC4_, CH_>),                         \
-             dim3((unsigned)M, gy), dim3(256), 0,                                                \
+    /* Split columns across 2 WGs/token (NTHR=128) only at tiny M<=2 (or NTHR=64 unchained M<=2);
+     * for M>=3 under AQL chaining, 1 WG/token (NTHR=256, 8 waves, 4 KiB burst) avoids 4x
+     * r4d_chain_done() atomic release contention across 16..32 WGs (3.1 us vs 6.5 us/call). */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && (small || inv_in) && M <= 64;
+    const uint32_t nthr = (!chain && M <= 2 && n >= 512) ? 64u : (M <= 2 && n >= 512) ? 128u : 256u;
+    const unsigned gy = (unsigned)((n + nthr * kAg1Cols - 1) / (nthr * kAg1Cols));
+#define R4D_AG1_NT(NT_, F32_, TK_, HC4_, WY_, CH_)                                               \
+    R4D_EMIT(s, (ag1_gather_hc_write_kernel<NT_, F32_, TK_, HC4_, WY_, CH_>),                    \
+             dim3((unsigned)M, gy), dim3(NT_), 0,                                                \
              (const uint16_t*)ye->data, (const void*)ew->data, inv,                              \
              (uint16_t*)y->data, (const uint16_t*)inj->data, (uint16_t*)h->data,                 \
              (uint32_t)M, (uint32_t)n, (uint32_t)hc, (uint32_t)top_k,                            \
              (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)irow, (uint32_t)hrow,                   \
-             small ? (const int32_t*)so->data : nullptr, (uint32_t)T,                            \
+             (!inv_in && small) ? (const int32_t*)so->data : nullptr, (uint32_t)T,               \
              sh ? (const uint16_t*)sh->data : nullptr,                                           \
              sh ? (const uint16_t*)sg->data : nullptr,                                           \
              (uint32_t)sh_ld, (uint32_t)sg_ld, sig)
+#define R4D_AG1(F32_, TK_, HC4_, WY_, CH_)                                                       \
+    (nthr == 64u  ? R4D_AG1_NT(64,  F32_, TK_, HC4_, WY_, CH_) :                                 \
+     nthr == 128u ? R4D_AG1_NT(128, F32_, TK_, HC4_, WY_, CH_) :                                 \
+                    R4D_AG1_NT(256, F32_, TK_, HC4_, WY_, CH_))
+#define R4D_AG1_WY(F32_, TK_, HC4_, CH_) \
+    (write_y ? R4D_AG1(F32_, TK_, HC4_, true, CH_) : R4D_AG1(F32_, TK_, HC4_, false, CH_))
 #define R4D_AG1_HC(F32_, TK_, CH_) \
-    (hc == 4 ? R4D_AG1(F32_, TK_, true, CH_) : R4D_AG1(F32_, TK_, false, CH_))
+    (hc == 4 ? R4D_AG1_WY(F32_, TK_, true, CH_) : R4D_AG1_WY(F32_, TK_, false, CH_))
 #define R4D_AG1_TK(F32_, CH_)                                                                    \
     (top_k == 8  ? R4D_AG1_HC(F32_, 8,  CH_) :                                                   \
      top_k == 10 ? R4D_AG1_HC(F32_, 10, CH_) :                                                   \
@@ -456,5 +562,7 @@ extern "C" int r4d_rad_ar_gather_hc_write_1rank(const RadArgs* a, RadStream s) {
     else                      return chain ? R4D_AG1_TK(false, r4dchain) : R4D_AG1_TK(false, R4dUnchained);
 #undef R4D_AG1_TK
 #undef R4D_AG1_HC
+#undef R4D_AG1_WY
 #undef R4D_AG1
+#undef R4D_AG1_NT
 }

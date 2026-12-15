@@ -145,6 +145,8 @@ struct HyperConn {
         rad_buf ye = 0, ew = 0, sorted = 0, sh = 0, sg = 0;   /* sh and sg: the shared arm, or 0 */
         int64_t top_k = 0;
         int64_t rows = 0;                                      /* one pass of the block, at most */
+        bool    inv_mode = false;                              /* `sorted` holds precomputed `inv` */
+        bool    keep_y = true;                                 /* whether `w.x.x` (`y`) is read later */
     };
     GatherSrc  gsrc{};
     rad_op     op_ar_gather_write = 0, op_ar_gather_write6 = 0;
@@ -307,10 +309,7 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
     int n_wr = 1;
     if (c.inject) wr[n_wr++] = w.inj;
     if (xrot) {
-        pq = decl_b(b, nm.f("%s.plain.q8", name), RAD_I8, { g.max_tok, g.n_embd });
-        ps = decl_b(b, nm.f("%s.plain.s8", name), RAD_F32, { g.max_tok, scale_groups(g.n_embd) });
-        if (!pq || !ps || w.x.g8 != RAD_SCALE_GROUP) return RAD_E_INVAL;
-        wr[n_wr++] = pq;     wr[n_wr++] = ps;
+        if (w.x.g8 != RAD_SCALE_GROUP) return RAD_E_INVAL;
         wr[n_wr++] = w.x.q8; wr[n_wr++] = w.x.s8;
     } else {
         if (c.quant)  { wr[n_wr++] = c.codes_i8 ? w.x.q8 : w.x.q; wr[n_wr++] = c.codes_i8 ? w.x.s8 : w.x.s; }
@@ -326,6 +325,7 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
                              RAD_F64("wadd", g.wadd), RAD_INT("inject", c.inject ? 1 : 0),
                              RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
                              RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
+                             RAD_INT("plain", xrot ? 0 : 1),
                              RAD_STR("mix", mix_e4m3 ? "e4m3" : "bf16")),
                   wts, n_wts);
     if (!op_read) return RAD_E_INVAL;
@@ -392,29 +392,34 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
     }
     if (rows < 1) return RAD_OK;
     const rad_buf rd[8] = { src.ye, src.ew, src.sorted, w.x.x, w.inj, w.h, src.sh, src.sg };
-    const rad_buf wr[2] = { w.x.x, w.h };
+    const rad_buf wr[2] = { w.h, w.x.x };
+    const bool keep_y = g.world != 1 || src.keep_y;
     /* One op per wire, the rotated form only beside the rotated write. An unresolved handle is 0:
      * the block keeps its gather and that wire's bound stays 0. */
-    op_ar_gather_write = g.world == 1
-                       ? RAD_OP_OPT(b, "ar_gather_hc_write",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
-                                               RAD_INT("hc", c.hc), RAD_INT("top_k", src.top_k),
-                                               RAD_INT("world_size", g.world),
-                                               RAD_STR("dtype", g.dtype),
-                                               RAD_STR("act", shared ? "sigmoid" : "none"),
-                                               RAD_INT("wire", 0)),
-                                    RAD_NOWEIGHTS)
-                       : RAD_OP(b, "ar_gather_hc_write",
-                                RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
-                                           RAD_INT("hc", c.hc), RAD_INT("top_k", src.top_k),
-                                           RAD_INT("world_size", g.world),
-                                           RAD_STR("dtype", g.dtype),
-                                           RAD_STR("act", shared ? "sigmoid" : "none"),
-                                           RAD_INT("wire", 0)),
-                                RAD_NOWEIGHTS);
+    if (g.world == 1) {
+        op_ar_gather_write = RAD_OP_OPT(b, "ar_gather_hc_write",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                                   RAD_INT("hc", c.hc), RAD_INT("top_k", src.top_k),
+                                                   RAD_INT("world_size", g.world),
+                                                   RAD_STR("dtype", g.dtype),
+                                                   RAD_STR("act", shared ? "sigmoid" : "none"),
+                                                   RAD_INT("wire", 0),
+                                                   RAD_INT("inv", src.inv_mode ? 1 : 0),
+                                                   RAD_INT("write_y", keep_y ? 1 : 0)),
+                                        RAD_NOWEIGHTS);
+    } else {
+        op_ar_gather_write = RAD_OP(b, "ar_gather_hc_write",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                            RAD_INT("hc", c.hc), RAD_INT("top_k", src.top_k),
+                                            RAD_INT("world_size", g.world),
+                                            RAD_STR("dtype", g.dtype),
+                                            RAD_STR("act", shared ? "sigmoid" : "none"),
+                                            RAD_INT("wire", 0)),
+                                 RAD_NOWEIGHTS);
+    }
     if (op_ar_gather_write) {
         RAD_ARCH_TRY(rad_op_reads (b, op_ar_gather_write, rd, shared ? 8 : 6));
-        RAD_ARCH_TRY(rad_op_writes(b, op_ar_gather_write, wr, 2));
+        RAD_ARCH_TRY(rad_op_writes(b, op_ar_gather_write, wr, keep_y ? 2 : 1));
         gather_rows = rows;
     }
     if (op_ar_write6) {
@@ -451,6 +456,7 @@ inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t ro
                                      RAD_F64("wadd", g.wadd), RAD_INT("inject", 1),
                                      RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
                                      RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
+                                     RAD_INT("plain", xrot ? 0 : 1),
                                      RAD_STR("mix", mix_e4m3 ? "e4m3" : "bf16")),
                           wts, 4);
     if (!op_wread) return RAD_OK;
@@ -474,10 +480,10 @@ inline void HyperConn::wread(RadCtx* c_, int64_t T) const {
                 RAD_W(w_inj),
                 brow_slice(w.x.x, 0, T, g.n_embd),
                 brow_slice(w.inj, 0, T, c.hc),
-                c.quant  ? brow_slice(xrot ? pq : c.codes_i8 ? w.x.q8 : w.x.q, 0, T,
-                                      g.n_embd) : RAD_NONE,
-                c.quant  ? brow_slice(xrot ? ps : c.codes_i8 ? w.x.s8 : w.x.s, 0, T,
-                                      scale_groups(g.n_embd)) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.q8 : w.x.q, 0, T,
+                                                g.n_embd) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.s8 : w.x.s, 0, T,
+                                                scale_groups(g.n_embd)) : RAD_NONE,
                 (c.rotate || xrot) ? brow_slice(xrot ? w.x.q8 : w.rq, 0, T, g.n_embd)
                                    : RAD_NONE,
                 (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, 0, T,
@@ -493,10 +499,10 @@ inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) con
                 c.inject ? RAD_W(w_inj) : RAD_NONE,
                 brow_slice(w.x.x, r0, rows, g.n_embd),
                 c.inject ? brow_slice(w.inj, r0, rows, c.hc) : RAD_NONE,
-                c.quant  ? brow_slice(xrot ? pq : c.codes_i8 ? w.x.q8 : w.x.q, r0, rows,
-                                      g.n_embd) : RAD_NONE,
-                c.quant  ? brow_slice(xrot ? ps : c.codes_i8 ? w.x.s8 : w.x.s, r0, rows,
-                                      scale_groups(g.n_embd)) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.q8 : w.x.q, r0, rows,
+                                                g.n_embd) : RAD_NONE,
+                (c.quant && !xrot) ? brow_slice(c.codes_i8 ? w.x.s8 : w.x.s, r0, rows,
+                                                scale_groups(g.n_embd)) : RAD_NONE,
                 (c.rotate || xrot) ? brow_slice(xrot ? w.x.q8 : w.rq, r0, rows, g.n_embd)
                                    : RAD_NONE,
                 (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, r0, rows,

@@ -172,14 +172,14 @@ __device__ __forceinline__ void scatter_small_place(
     for (uint32_t i = tid; i < T; i += blockDim.x) {
         const int32_t e = sl.e[i];
         if (e < 0) {
-            if constexpr (INV) inv[i] = -1;
+            if constexpr (INV) { if (inv) inv[i] = -1; }
             continue;
         }
         const int32_t o = sl.off[e], n = sl.cnt[e];
         int32_t rank = 0;
         for (int32_t k = 0; k < n; ++k) rank += sl.run[o + k] < (int32_t)i;
         sorted[o + rank] = (int32_t)i;
-        if constexpr (INV) inv[i] = o + rank;
+        if constexpr (INV) { if (inv) inv[i] = o + rank; }
     }
 }
 

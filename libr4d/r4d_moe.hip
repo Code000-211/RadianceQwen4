@@ -322,7 +322,7 @@ __global__ __launch_bounds__(NW * kWave) void router_topk_scatter_kernel(
     const uint16_t* __restrict__ lg, int32_t* __restrict__ ids, uint16_t* __restrict__ w,
     int32_t* __restrict__ sorted, int32_t* __restrict__ off, int32_t* __restrict__ cnt,
     uint32_t M, uint32_t n_expert, uint32_t n_local, uint32_t top_k, uint32_t lg_ld, int norm,
-    int32_t base, Protect prot) {
+    int32_t base, Protect prot, int32_t* __restrict__ inv) {
     __shared__ ScatterLds<NW> sl;
     const uint32_t wave = threadIdx.x / kWave, lane = threadIdx.x % kWave;
     for (uint32_t e = threadIdx.x; e < n_local; e += blockDim.x) sl.cnt[e] = 0;
@@ -330,7 +330,7 @@ __global__ __launch_bounds__(NW * kWave) void router_topk_scatter_kernel(
     for (uint32_t m = wave; m < M; m += NW)
         router_topk_row<MAXOWN>(lg, ids, w, m, n_expert, top_k, lg_ld, norm, lane, snk);
     lds_barrier();
-    scatter_small_place(sorted, off, cnt, M * top_k, n_local, sl);
+    scatter_small_place<NW, true>(sorted, off, cnt, M * top_k, n_local, sl, inv);
 }
 
 /* The general form, in three passes so it stays stable without an atomic deciding order. `bcnt` is
@@ -2475,6 +2475,10 @@ extern "C" int r4d_rad_router_topk_scatter(const RadArgs* a, RadStream stream) {
     if (r4d_numel(ids) < T || r4d_numel(w) < T) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(sorted) < T) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(off) < n_local + 1 || r4d_numel(cnt) < n_local) return R4D_NO(RAD_E_SHAPE);
+    const RadTensor* inv = r4d_opt(a, 6);
+    if (inv && !inv->data) inv = nullptr;
+    if (inv && (inv->dtype != RAD_I32 || !r4d_contig(inv) || r4d_numel(inv) < T))
+        return R4D_NO(RAD_E_SHAPE);
 
 #define R4D_RTS_L(OWN, NWV)                                                                     \
     emit_rc = R4D_EMIT(stream, (router_topk_scatter_kernel<OWN, NWV>), dim3(1),                 \
@@ -2483,7 +2487,8 @@ extern "C" int r4d_rad_router_topk_scatter(const RadArgs* a, RadStream stream) {
                        (uint16_t*)w->data, (int32_t*)sorted->data, (int32_t*)off->data,         \
                        (int32_t*)cnt->data, (uint32_t)M, (uint32_t)n_expert,                    \
                        (uint32_t)n_local, (uint32_t)top_k,                                      \
-                       (uint32_t)lg_ld, (int)norm, (int32_t)base, prot)
+                       (uint32_t)lg_ld, (int)norm, (int32_t)base, prot,                         \
+                       inv ? (int32_t*)inv->data : (int32_t*)nullptr)
     /* The narrowest instantiation, as in the standalone selection.
      *
      * One wave per row, rounded to a power of two between 8 and 32 waves: a wave selects its rows
@@ -3716,7 +3721,7 @@ __device__ __forceinline__ rg_v8f rg_item(const uint16_t* __restrict__ A,
 struct RgGeom {
     uint32_t M, K, n_expert, n_local, top_k, lg_ld;
     int32_t  norm, base;
-    uint32_t sk, tpb, nrb, skg;
+    uint32_t sk, tpb, nrb, skg, map_cap;
 };
 
 /* `lg` is neither const nor __restrict__: every block writes it and the last one reads it back. */
@@ -3725,7 +3730,8 @@ __global__ __launch_bounds__(NW * kWave) void router_gemm_topk_scatter_kernel(
     const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
     const uint16_t* __restrict__ Wg, uint16_t* lg, uint16_t* __restrict__ gate,
     int32_t* __restrict__ ids, uint16_t* __restrict__ w, int32_t* __restrict__ sorted,
-    int32_t* __restrict__ off, int32_t* __restrict__ cnt, unsigned int* __restrict__ ctr,
+    int32_t* __restrict__ off, int32_t* __restrict__ cnt, int32_t* __restrict__ inv,
+    uint32_t* __restrict__ map, unsigned int* __restrict__ ctr,
     RgGeom g, Protect prot) {
     /* The GEMM's partial tiles, then (last block only, after two barriers) the sort's LDS; the
      * shim sizes it for the larger. */
@@ -3787,7 +3793,50 @@ __global__ __launch_bounds__(NW * kWave) void router_gemm_topk_scatter_kernel(
         for (uint32_t m = wave; m < g.M; m += NW)
             router_topk_row<MAXOWN>(lg, ids, w, m, g.n_expert, g.top_k, g.lg_ld, g.norm, lane, snk);
         lds_barrier();
-        scatter_small_place(sorted, off, cnt, g.M * g.top_k, g.n_local, sl);
+        const uint32_t T = g.M * g.top_k;
+        scatter_small_place<NW, true>(sorted, off, cnt, T, g.n_local, sl, inv);
+        if (map && g.map_cap > 0u) {
+            lds_barrier();
+            uint32_t mcarry = 0u;
+            for (uint32_t b = 0u, t = 0u; b < g.n_local; b += NW * kWave, ++t) {
+                const uint32_t e = b + tid;
+                const uint32_t m = (e < g.n_local) ? (uint32_t)sl.cnt[e] : 0u;
+                const int32_t  v = (int32_t)((m + 15u) >> 4);
+                const int32_t  x = r4d_moesort::wave_incl_scan_i32(v, lane);
+                if (lane == kWave - 1u) sl.wt[t][wave] = x;
+                lds_barrier();
+                int32_t below = 0, tot = 0;
+#pragma unroll
+                for (uint32_t k = 0; k < NW; ++k) {
+                    const int32_t c = sl.wt[t][k];
+                    below += (k < wave) ? c : 0;
+                    tot   += c;
+                }
+                if (e < g.n_local && m > 0u) {
+                    const uint32_t lo = (uint32_t)sl.off[e];
+                    uint32_t o = mcarry + (uint32_t)(below + x - v);
+                    for (uint32_t r = 0u; r < m; r += 16u, ++o) {
+                        if (o >= g.map_cap) break;
+                        const uint32_t nr = (m - r < 16u) ? (m - r) : 16u;
+                        map[1u + 2u * o] = e | (nr << 16);
+                        map[2u + 2u * o] = lo + r;
+                    }
+                }
+                mcarry += (uint32_t)tot;
+                lds_barrier();
+            }
+            if (tid == 0u) {
+                const uint32_t live0 = (uint32_t)off[g.n_local];
+                const uint32_t live  = live0 < T ? live0 : T;
+                uint32_t o = mcarry;
+                for (uint32_t r = live; r < T; r += 16u, ++o) {
+                    if (o >= g.map_cap) break;
+                    map[1u + 2u * o] = kMapTail;
+                    map[2u + 2u * o] = r;
+                }
+                map[0] = o < g.map_cap ? o : g.map_cap;
+            }
+        }
     }
     if (CH::on) r4d_chain_done();
 }
@@ -3885,6 +3934,10 @@ extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stre
     const RadTensor* off    = r4d_opt(a, 7);
     const RadTensor* cnt    = r4d_opt(a, 8);
     const RadTensor* gate   = r4d_opt(a, 9);
+    const RadTensor* inv    = r4d_opt(a, 10);
+    const RadTensor* rmap   = r4d_opt(a, 11);
+    if (inv && !inv->data) inv = nullptr;
+    if (rmap && !rmap->data) rmap = nullptr;
     if (!x || !wr || !lg || !ids || !w || !sorted || !off || !cnt) return R4D_NO(RAD_E_INVAL);
     if ((wg != nullptr) != (gate != nullptr)) return R4D_NO(RAD_E_INVAL);
 
@@ -3927,6 +3980,14 @@ extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stre
     if (r4d_numel(ids) < T || r4d_numel(w) < T) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(sorted) < T) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(off) < n_local + 1 || r4d_numel(cnt) < n_local) return R4D_NO(RAD_E_SHAPE);
+    if (inv && (inv->dtype != RAD_I32 || !r4d_contig(inv) || r4d_numel(inv) < T))
+        return R4D_NO(RAD_E_SHAPE);
+    long long map_cap = 0;
+    if (rmap) {
+        if (rmap->dtype != RAD_U32 || !r4d_contig(rmap) || r4d_numel(rmap) < 3)
+            return R4D_NO(RAD_E_SHAPE);
+        map_cap = (r4d_numel(rmap) - 1) / 2;
+    }
 
     /* The unfused launches' splits: gemm_bf16_nt_m16/_m64 ask cfg_for with ceil(N/16) tiles, so
      * the router asks with its width and the gate with one tile. */
@@ -3966,6 +4027,7 @@ extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stre
     g.norm = (int32_t)norm;          g.base = (int32_t)base;
     g.sk = (uint32_t)cr.sk;          g.tpb = (uint32_t)tpb;
     g.nrb = (uint32_t)nrb;           g.skg = wg ? (uint32_t)cg.sk : 0u;
+    g.map_cap = (uint32_t)map_cap;
     const dim3 grid((unsigned)(nrb + (wg ? 1 : 0)), (unsigned)((M + 15) / 16));
 
 #define R4D_RG_E(OWN, NWV, CH_)                                                                 \
@@ -3975,7 +4037,10 @@ extern "C" int r4d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream stre
                        wg ? (const uint16_t*)wg->data : (const uint16_t*)nullptr,               \
                        (uint16_t*)lg->data, gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,  \
                        (int32_t*)ids->data, (uint16_t*)w->data, (int32_t*)sorted->data,         \
-                       (int32_t*)off->data, (int32_t*)cnt->data, ctr, g, prot)
+                       (int32_t*)off->data, (int32_t*)cnt->data,                                \
+                       inv ? (int32_t*)inv->data : (int32_t*)nullptr,                           \
+                       rmap ? (uint32_t*)rmap->data : (uint32_t*)nullptr,                       \
+                       ctr, g, prot)
 #define R4D_RG_L(OWN, NWV)                                                                      \
     do { if (chain) R4D_RG_E(OWN, NWV, r4dchain); else R4D_RG_E(OWN, NWV, R4dUnchained); } while (0)
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;

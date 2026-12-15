@@ -900,9 +900,10 @@ extern "C" int RAD_FUSE_FN(fuse_ar_gather_hc_write)(const RadParam* p, int n_p, 
     if (!out) return RAD_E_INVAL;
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), k = pi(p, n_p, "top_k");
     if (M <= 0 || n <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    if (pi(p, n_p, "write_y", 1) == 0) return RAD_E_UNSUPPORTED;
     switch (step) {
     case 0: {
-        Step s(out, "moe_gather");
+        Step s(out, pi(p, n_p, "inv", 0) != 0 ? "moe_gather_inv" : "moe_gather");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "top_k")
          .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "act");
         return s.wire({ 0, 1, 2, 3, 4, 5 });   /* y_expert, expert_w, sorted_tok, shared, gate, y */

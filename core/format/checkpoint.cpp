@@ -3428,6 +3428,10 @@ int Checkpoint::open(const std::string& path) {
 }
 
 int Checkpoint::add_draft(const std::string& dir, const std::string& prefix) {
+    if (kind_ == None) {
+        kind_ = SafeT;
+        path_ = dir;
+    }
     if (kind_ != SafeT) {
         RAD_ERR("a drafter is merged into a safetensors target's namespace; %s is not one",
                 path_.c_str());

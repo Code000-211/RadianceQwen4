@@ -532,6 +532,7 @@ extern "C" int RAD_SHAPES_FN(shape_hc_read)(const RadParam* p, int n_p, int oper
     const int64_t inject = pi(p, n_p, "inject", 1);
     const int64_t group  = pi(p, n_p, "group", 0);
     const int64_t rotate = pi(p, n_p, "rotate", 0);
+    const int64_t plain  = pi(p, n_p, "plain", 1);
     const uint32_t D = dt_act(p, n_p, "dtype");
     const int64_t HN = hc * n;
     const RadOpdDesc l[] = {
@@ -542,8 +543,8 @@ extern "C" int RAD_SHAPES_FN(shape_hc_read)(const RadParam* p, int n_p, int oper
         inject ? opd(D, hc, HN) : opd_none(),                 /* inject_w */
         opd(D, M, n),                                         /* x */
         inject ? opd(D, M, hc) : opd_none(),                  /* inj */
-        group > 0 ? opd((uint32_t)RAD_F8E4M3, M, n) : opd_none(),
-        group > 0 ? opd((uint32_t)RAD_F32, M, n / (group > 0 ? group : 1)) : opd_none(),
+        group > 0 && plain ? opd((uint32_t)RAD_F8E4M3, M, n) : opd_none(),
+        group > 0 && plain ? opd((uint32_t)RAD_F32, M, n / (group > 0 ? group : 1)) : opd_none(),
         group > 0 && rotate ? opd((uint32_t)RAD_F8E4M3, M, n) : opd_none(),           /* rq */
         group > 0 && rotate ? opd((uint32_t)RAD_F32, M, n / group) : opd_none(),      /* rscale */
     };
@@ -1852,6 +1853,7 @@ extern "C" int RAD_SHAPES_FN(shape_router_topk_scatter)(const RadParam* p, int n
         opd((uint32_t)RAD_I32, M * k),
         opd((uint32_t)RAD_I32, nl + 1),
         opd((uint32_t)RAD_I32, nl),
+        opd_none(),
     };
     RAD_SHAPE_PICK(l);
 }
@@ -1881,6 +1883,8 @@ extern "C" int RAD_SHAPES_FN(shape_router_gemm_topk_scatter)(const RadParam* p, 
         opd((uint32_t)RAD_I32, nl + 1),
         opd((uint32_t)RAD_I32, nl),
         opd(D, M, 1),
+        opd_none(),
+        opd_none(),
     };
     RAD_SHAPE_PICK(l);
 }
