@@ -12,6 +12,7 @@
 // No fp8-P leg and no non-CONTIG alternative here; r4d_attn_prefill_h256_gqa6.hip documents the
 // full option set.
 #include "r4d.h"
+#include "r4d_qsa_verify.h"
 #include "r4d_common.h"
 #include "r4d_dt16.h"
 #include "r4d_q8.h"     // the gate quantiser's 8-bit codes: E4M3, or int8 (GQ 2 and 3)
@@ -117,7 +118,7 @@ __host__ __device__ __forceinline__ int r4d_attn_wlo(int ctx, int q_len, int qro
 // The body: its blocks return early (empty slots, tiles past the window), so the chained form
 // (r4d_chain.h) wraps it below rather than bracketing it in place.
 template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT,
-         int WIN = 0>
+         int WIN = 0, bool ROW_FIRST = false>
 __device__ __forceinline__
 void r4d_attn_decode_body(const R4DArgs& a, int splits)
 {
@@ -201,7 +202,12 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     if constexpr (K6) __builtin_assume(tid < NTHR);
     const int c = lane & 15, h = lane >> 4;
 
-    const int sp = blockIdx.x, kvh = blockIdx.y, seq = blockIdx.z;
+    // Row-first grids put adjacent sparse queries on the same head and
+    // segment next to each other for cache reuse. Keep each row's own table,
+    // length, and partial address, even across a sequence boundary.
+    const int sp = ROW_FIRST ? blockIdx.z : blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int seq = ROW_FIRST ? blockIdx.x : blockIdx.z;
     // kvh is the query group; under KVREP the cache head it reads is kvh / kv_rep
     const int kvc = KVREP ? kvh / a.kv_rep : kvh;
     const int ctx = a.seqused_k[seq];
@@ -235,9 +241,36 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
         }
     }
 
+    // A one-query GQA8 wave has eight spare WMMA rows. Both waves of a
+    // pair independently check the same immutable page IDs. Only the even
+    // wave writes both partials on a match. No cross-workgroup barrier.
+    bool paired = false;
+    if constexpr (ROW_FIRST) {
+        static_assert(NWARPS == 1 && GQA == 8 && BS == 4 && TILE == 16 && !WIN);
+        const int mate = seq ^ 1;
+        if (mate < a.num_seqs) {
+            const int other = a.seqused_k[mate];
+            const int end = min(ctx, t_hi * TILE);
+            if (r4d_qsa::same_span(other, splits, tps, t_lo, end)) {
+                const int* left = a.block_table + (size_t)(seq & ~1) * a.max_blocks;
+                const int* right = left + a.max_blocks;
+                const int stop = (end + BS - 1) / BS;
+                paired = true;
+                for (int b = t_lo * (TILE / BS); b < stop; b += 32) {
+                    const int j = b + lane;
+                    if (__ballot(j < stop && left[j] != right[j])) {
+                        paired = false;
+                        break;
+                    }
+                }
+                if (paired && (seq & 1)) return;
+            }
+        }
+    }
+
     const int row = warp * 16 + c;
     const int qi = row / GQA, hi = row - qi * GQA;
-    const bool live = (qi < qlen);
+    const bool live = (qi < qlen) || paired;
     const int qrow = live ? qi : (qlen - 1);
     const int qhead = kvh * GQA + hi;
 
@@ -280,7 +313,9 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     // The row's absolute position. Causal masking bounds the key by it; non-causal masking
     // bounds it by the sequence, with the window applied on both sides (a block-diffusion
     // drafter's own block).
-    const int pos = ctx - qlen + qrow;
+    // Paired sparse rows are separate one-query sequences, each causal
+    // through the end of the matched segment.
+    const int pos = ctx - qlen + (paired ? 0 : qrow);
     const int cz  = a.causal_seq ? (int)((const unsigned char*)a.causal_seq)[seq] : a.causal;
     const int klimit = cz ? pos
                           : ((WIN && a.window > 0) ? min(ctx - 1, pos + a.window - 1)
@@ -906,19 +941,19 @@ __device__ __forceinline__ float r4d_gq_clamp(float v) { return fminf(fmaxf(v, -
 
 // The plain decode kernel, and the chained one (r4dchain*, r4d_chain.h) over the same body.
 template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT,
-         int WIN = 0>
+         int WIN = 0, bool ROW_FIRST = false>
 __global__ __launch_bounds__(NWARPS * 32) __attribute__((amdgpu_waves_per_eu(1, HEAD_DIM == 256 ? 6 : 8)))
 void r4d_attn_decode_kernel(const R4DArgs a, int splits)
 {
-    r4d_attn_decode_body<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>(a, splits);
+    r4d_attn_decode_body<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN, ROW_FIRST>(a, splits);
 }
 template<int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT,
-         int WIN = 0>
+         int WIN = 0, bool ROW_FIRST = false>
 __global__ __launch_bounds__(NWARPS * 32) __attribute__((amdgpu_waves_per_eu(1, HEAD_DIM == 256 ? 6 : 8)))
 void r4dchain_attn_decode(const R4DArgs a, int splits)
 {
     r4d_chain_wait_vec();
-    r4d_attn_decode_body<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>(a, splits);
+    r4d_attn_decode_body<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN, ROW_FIRST>(a, splits);
     r4d_chain_done();
 }
 

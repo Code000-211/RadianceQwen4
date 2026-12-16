@@ -4576,10 +4576,18 @@ static void attn_qsa_union_gqa8_case(const Plugin& pl) {
         const RadKernelInfo* r = find(pl, rn);
         if (!r) { skip(rn, "row absent"); continue; }
         /* rowb: a token's row of one KV head in bytes (K then V; int8 adds the two f16 scales) */
-        const int64_t nq = 16, nkv = 2, hd = 256, bs = 4, rowb = i8 ? 2 * hd + 4 : 4 * hd;
-        for (const int64_t NR : { 64, 300, 1000 }) {
+        // Small i8 launches exercise the sparse verify path on TP1 and TP2.
+        struct Shape { int64_t rows, heads; };
+        for (const Shape shape : { Shape{2, 1}, Shape{2, 2}, Shape{4, 1}, Shape{4, 2},
+                                   Shape{8, 1}, Shape{8, 2}, Shape{17, 1}, Shape{17, 2},
+                                   Shape{64, 2}, Shape{300, 2}, Shape{1000, 2} }) {
+            const int64_t NR = shape.rows, nkv = shape.heads, nq = 8 * nkv;
+            if (NR < 64 && !i8) continue;
+            const int64_t hd = 256, bs = 4, rowb = i8 ? 2 * hd + 4 : 4 * hd;
             const int64_t ctx = 3000;
-            const UselWork w = usel_work(NR, ctx, 0, (uint32_t)NR);
+            // Four rows force identical lists, the other widths mix partial
+            // matches, disjoint pages, different tails and padding.
+            const UselWork w = usel_work(NR, ctx, NR == 4 ? 1 : 0, (uint32_t)NR);
             /* The cache: every (page, kv head, token) row bounded random; int8 codes with small f16
              * scales. kf(): a key's K as the kernel reads it. */
             std::vector<uint8_t> kv((size_t)(w.pages * nkv * bs * rowb));
@@ -4656,7 +4664,7 @@ static void attn_qsa_union_gqa8_case(const Plugin& pl) {
                     std::vector<RadParam> ps = { PI("q_len", 1), PI("head_dim", hd), PI("gqa", nq / nkv),
                         PI("block_size", bs), PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
                         PS("kv_dtype", i8 ? "i8" : "bf16"), PI("n_head", nq), PI("max_seqs", NR),
-                        PI("max_ctx", W * bs), PI("group", 128), PS("act", "sigmoid") };
+                        PI("max_ctx", NR < 64 ? 32768 : W * bs), PI("group", 128), PS("act", "sigmoid") };
                     RadArgs a = make_args(ts, ps);
                     if (r->scratch) {
                         const int64_t need = r->scratch(&a);
@@ -4669,17 +4677,24 @@ static void attn_qsa_union_gqa8_case(const Plugin& pl) {
                     }
                     out[form].rc = r->launch(&a, nullptr);
                     if (st_stream_sync(nullptr) != hipSuccess) out[form].rc = -997;
-                    out[form].o.resize(ob); out[form].q.resize(q8b);
+                    out[form].o.resize(ob); out[form].q.resize(q8b); out[form].s.resize(sb);
                     st_memcpy(out[form].o.data(), d_o, ob, hipMemcpyDeviceToHost);
                     st_memcpy(out[form].q.data(), d_q8, q8b, hipMemcpyDeviceToHost);
+                    st_memcpy(out[form].s.data(), d_s, sb, hipMemcpyDeviceToHost);
                     dfree_all();
                 }
-                const std::string what = fmt("%s: the union form against the per-row form at %lld rows, "
-                                             "queries that single out a key %s", rn, (long long)NR,
+                const std::string what = fmt("%s: 513 vs 600 pages at TP%lld, %lld rows, "
+                                             "queries that single out a key %s", rn, (long long)(2 / nkv), (long long)NR,
                                              outside ? "the row must not read" : "of the row's own");
                 if (out[0].rc != RAD_OK || out[1].rc != RAD_OK) {
                     ok(what.c_str(), false, fmt("rc=%d, %d", out[0].rc, out[1].rc));
                     continue;
+                }
+                const char* mode = std::getenv("RADIANCE_QSA_VERIFY");
+                if (NR < 64 && mode && !std::strcmp(mode, "2")) {
+                    ok((what + " (exact KV reuse)").c_str(),
+                       out[0].o == out[1].o && out[0].q == out[1].q && out[0].s == out[1].s,
+                       "compare bf16 outputs, quantized codes and scales");
                 }
                 double worst = 0.0;
                 int64_t live = 0, qdiff = 0;

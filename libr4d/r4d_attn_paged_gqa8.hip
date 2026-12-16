@@ -286,6 +286,23 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     const int nw = (rows + 15) / 16;
     int splits = r4d_decode_splits(a, G8_D_TILE);
 
+    constexpr bool qsa_i8 = HEAD_DIM == 256 && G8_GQA == 8 && G8_BLOCK_SIZE == 4 &&
+                            KVP == 0 && XOPT == O_KVI8;
+    bool row_first = false;
+    if constexpr (qsa_i8) {
+        if (gq && !a->k_descale && !a->v_descale && a->q_len == 1 && !a->splits && !a->cu_q && !a->spec_parent &&
+            !a->window && !a->causal_seq && a->kv_rep <= 1) {
+            static const int mode = [] {
+                const char* e = std::getenv("RADIANCE_QSA_VERIFY");
+                return e && e[0] >= '1' && e[0] <= '3' && !e[1] ? e[0] - '0' : 0;
+            }();
+            const auto plan = r4d_qsa::plan(mode, splits, a->kv_heads, a->num_seqs,
+                                             a->max_blocks, G8_D_TILE);
+            splits = plan.splits;
+            row_first = plan.row_first;
+        }
+    }
+
     /* The prefill form (r4d_attn_usel.h): the union builder, the tiled attention and the decode
      * kernel for the tiles handed back, each row's partial its one segment; then the merge below. */
     bool usel = false;
@@ -320,6 +337,17 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     /* One-wave workgroups stage V as codes (O_V8): same conversion count, half the LDS. The int8
      * cache stages V widened (the kernel drops O_V8 under it). */
     if      (usel)    { /* launched above */ }
+    else if (row_first) {
+        if constexpr (qsa_i8) {
+#define G8_ROW_FIRST(K_) \
+            emit_rc = R4D_EMIT(stream, (K_<1, G8_D_TILE, HEAD_DIM, G8_GQA, G8_BLOCK_SIZE, KVP, \
+                                           G8_D_OPT | O_V8 | XOPT, 0, true>), \
+                               dim3(a->num_seqs, a->kv_heads, splits), dim3(32), 0, *a, splits)
+            if (chain) G8_ROW_FIRST(r4dchain_attn_decode);
+            else       G8_ROW_FIRST(r4d_attn_decode_kernel);
+#undef G8_ROW_FIRST
+        }
+    }
     else if (nw == 1) G8_LAUNCH(1, O_V8);
     else if (nw == 2) G8_LAUNCH(2, 0);
     else if (nw == 3) G8_LAUNCH(3, 0);

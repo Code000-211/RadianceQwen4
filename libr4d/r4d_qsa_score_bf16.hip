@@ -262,6 +262,7 @@ __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
     /* Causal early exit before loading the 16 query rows: qsa_select only reads blocks
      * b < (pos[row] + 1) / ratio, so a wave whose first block lies past every query in this
      * tile has zero visible scores. */
+    int tile_bound = nb;
     if (pos && ratio > 0) {
         int mp = (m0 + col < M) ? pos[m0 + col] : -1;
         mp = max(mp, __shfl_xor(mp, 8));
@@ -270,6 +271,7 @@ __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
         mp = max(mp, __shfl_xor(mp, 1));
         const int cmax = mp >= 0 ? (mp + 1) / ratio : 0;
         if (wb0 >= cmax) return;
+        tile_bound = cmax;
     }
     const float inv = rsqrtf((float)(kMxKS * 16));
 
@@ -301,7 +303,11 @@ __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
         const int mend = cu[seq + 1] < mlim ? cu[seq + 1] : mlim;
         const bool live = row >= m && row < mend;
         int nbs  = nc[seq] < nb ? nc[seq] : nb;
-        if (pos && ratio > 0) {
+        // The entire tile belongs to one sequence in the common verify
+        // case. Reuse its causal bound instead of repeating four shuffles.
+        if (m == m0 && mend == mlim) {
+            if (tile_bound < nbs) nbs = tile_bound;
+        } else if (pos && ratio > 0) {
             int mp = live ? pos[row] : -1;
             mp = max(mp, __shfl_xor(mp, 8));
             mp = max(mp, __shfl_xor(mp, 4));

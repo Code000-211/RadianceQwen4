@@ -399,3 +399,51 @@ with:
 
 **Count the reach, not the prompt.** The bound is on the context each query sees, so a prompt a
 few tokens under it crosses the bound during decode and is expected to start differing there.
+
+## Qwen4 GQA8 sparse verification on gfx1201
+
+The matrix indexer reuses the causal upper bound of a tile when all its
+queries belong to one sequence. Mixed tiles still bound each part separately.
+
+Set `RADIANCE_QSA_VERIFY` before starting the process. The default is 0.
+The switch controls gated i8 attention on the target model during DFlash2
+verification. It also applies to other launches with the same shape, including
+short prefill chunks. The drafter's own sliding window is unchanged.
+
+| Mode | Split count | KV reads |
+| --- | --- | --- |
+| 0 | Existing policy | Independent rows |
+| 1 | Compact | Independent rows |
+| 2 | Existing policy | Pair matching segments |
+| 3 | Compact | Pair matching segments |
+
+The dispatcher accepts 2–32 single-query rows with 513 pages, head dimension
+256, GQA8, page size 4 and either two local KV heads (TP=1) or one (TP=2).
+Explicit split settings take precedence. The split policy starts from the
+existing rank-local count, caps it at 64 and removes trailing empty splits
+for 129 tiles of 16 tokens. Eight rows at 32K give 16 splits on TP=1 and
+32 on TP=2 before compaction, 15 and 26 afterwards. Different reduction
+boundaries can change rounding and draft acceptance.
+
+In modes 2 and 3 adjacent rows compare the physical pages of each segment.
+Equal tile strides, token ranges and ordered page IDs let one wave compute
+both sets of eight heads. Otherwise each row reads its own pages. An odd
+last row runs alone. The comparison costs time even when no segment matches.
+
+Run these checks on an R9700 with the rebuilt plugin and selftest on PATH
+and set R4D_SO to the absolute path of libr4d.so.
+
+```sh
+set -e
+r4d_selftest "$R4D_SO" --case qsa_score_bf16
+for mode in 0 1 2 3; do
+    RADIANCE_QSA_VERIFY=$mode r4d_selftest "$R4D_SO" --case attn_qsa_union_gqa8
+done
+```
+
+The selftest compares against a wider table that bypasses the policy.
+Mode 2 requires byte equality of outputs, codes and scales on the small
+cases. Test both server configurations separately with fixed prompts, seed,
+sampling, draft depth and power cap. Compare greedy text, acceptance,
+time per output token and TTFT for 16 and 128 new tokens after cached
+32K and 64K histories. Record each mode in a fresh process.
